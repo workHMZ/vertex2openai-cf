@@ -26,7 +26,25 @@ Real upstream checks ran on Linux with Node 24.22.3 and an existing gcloud login
 | Project-scoped OpenAI compatibility | 7 | All passed (2.11–6.90 s per scenario) |
 | **Total** | **14** | **14 passed, 0 failed; 16 HTTP requests, no retries (1 min 57 s)** |
 
-Each route covered parameter filtering with `reasoning_effort: "none"` (`LOW`), `-nothinking` streaming, `-max` (`XHIGH`), JSON Schema output, a signed function-call round trip, and streaming/non-streaming Responses conversion. No production deployment was performed for this validation.
+Each route covered parameter filtering with `reasoning_effort: "none"` (`LOW`), `-nothinking` streaming, `-max` (`XHIGH`), JSON Schema output, a signed function-call round trip, and streaming/non-streaming Responses conversion.
+
+After deploying v2.1.6 to Cloudflare Workers (service-account authentication, `global` location; existing secrets and variables preserved), production checks verified all endpoints end to end. Streaming answers were reassembled from the SSE deltas before matching, and each stream ended with its terminal event:
+
+| Production check | Result | Wall time |
+| --- | --- | ---: |
+| `GET /` health and `GET /v1/models` | HTTP 200 · **81 model variants** (including 6 `[PAY] gemini-4-neon*` ids) | 0.14 s / 0.06 s |
+| Chat `n=2` local validation | HTTP 400 · `only supports n=1` before contacting Vertex | 0.03 s |
+| Chat (`[PAY] gemini-4-neon`, `reasoning_effort: "none"`, filtered penalties/sampling) | HTTP 200 · `NEON_CF_OK` · stop (44 in, 39 out, 32 reasoning) | 3.35 s |
+| Chat (`[PAY] gemini-4-neon`, effort omitted) | HTTP 200 · `NEON_CF_OK` · stop (35 reasoning) | 3.05 s |
+| Chat streaming (`[PAY] gemini-4-neon`, `reasoning_effort: "xhigh"`) | HTTP 200 · `NEON_CF_OK` · `[DONE]` (54 reasoning) | 1.79 s |
+| Chat streaming (`[PAY] gemini-4-neon-nothinking` overriding `high`) | HTTP 200 · `NEON_CF_OK` · `[DONE]` (32 reasoning) | 2.46 s |
+| Chat (`[PAY] gemini-4-neon-max` overriding `low`) | HTTP 200 · `NEON_CF_OK` · stop (35 reasoning) | 2.60 s |
+| Chat (`[PAY] gemini-4-neon-openai`, `reasoning_effort: "xhigh"`) | HTTP 200 · `NEON_CF_OK` · stop (33 reasoning) | 3.71 s |
+| Responses (`[PAY] gemini-4-neon`, `reasoning.effort: "minimal"`) | HTTP 200 · completed · `NEON_CF_OK` (44 in, 33 out) | 2.18 s |
+| Responses streaming (`[PAY] gemini-4-neon`, `reasoning.effort: "xhigh"`) | HTTP 200 · `NEON_CF_OK` · completed event (44 in, 48 out) | 2.19 s |
+| Chat (`[PAY] gemini-4-neon-search`) | HTTP 200 · grounded one-sentence answer · stop | 15.17 s |
+
+An earlier pass over the same 12 checks on the same deployment also returned the expected status codes. Reasoning-token counts vary between runs on these short prompts, so they do not rank thinking levels.
 
 Run the reproducible converter checks with `npm run test:neon:gcloud`; see [test instructions](../test/README.md#gemini-4-checks-with-an-existing-gcloud-login). `gemini-4-neon` keeps the upstream default (`HIGH`) when no effort is given, clamps `none`/`minimal`/`-nothinking` to `LOW`, and maps `xhigh`/`max`/`-max` to `XHIGH`. The cyber-permissive variant follows the same rules per Google's guide but was not callable from the test project. These results do **not** validate Express-key credentials, image/document input, or long decode on Neon. See [Google's Neon guide](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-neon).
 
