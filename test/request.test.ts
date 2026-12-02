@@ -23,9 +23,11 @@ const req = (over: Partial<OpenAIRequest> = {}): OpenAIRequest => ({
   ...over,
 });
 
-describe("Gemini 4 Hydrogen, Carbon and Argon requests", () => {
+describe("Gemini 4 Neon, Hydrogen, Carbon and Argon requests", () => {
   test("filters unsupported and ignored parameters on both upstream routes", () => {
     for (const model of [
+      "gemini-4-neon",
+      "gemini-4-neon-cyber-permissive",
       "gemini-4-hydrogen",
       "gemini-4-carbon",
       "gemini-4-carbon-cyber-permissive",
@@ -56,8 +58,8 @@ describe("Gemini 4 Hydrogen, Carbon and Argon requests", () => {
   });
 
   test("keeps the upstream default and maps both thinking suffixes", () => {
-    for (const baseModel of ["gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-carbon-cyber-permissive", "gemini-4-argon"]) {
-      const top = baseModel === "gemini-4-hydrogen" ? "XHIGH" : "HIGH";
+    for (const baseModel of ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-carbon-cyber-permissive", "gemini-4-argon"]) {
+      const top = /^gemini-4-(neon|hydrogen)/.test(baseModel) ? "XHIGH" : "HIGH";
       for (const [suffix, level] of [["", undefined], ["-nothinking", "LOW"], ["-max", top]] as const) {
         const request = req({ model: `${baseModel}${suffix}` });
         const info = parseModelName(request.model);
@@ -70,8 +72,8 @@ describe("Gemini 4 Hydrogen, Carbon and Argon requests", () => {
     }
   });
 
-  test("only Hydrogen receives XHIGH for xhigh and max effort", () => {
-    for (const [model, top] of [["gemini-4-hydrogen", "XHIGH"], ["gemini-4-carbon", "HIGH"], ["gemini-3.8-flash", "HIGH"]] as const) {
+  test("only Neon and Hydrogen receive XHIGH for xhigh and max effort", () => {
+    for (const [model, top] of [["gemini-4-neon", "XHIGH"], ["gemini-4-hydrogen", "XHIGH"], ["gemini-4-carbon", "HIGH"], ["gemini-3.8-flash", "HIGH"]] as const) {
       for (const [effort, level] of [["high", "HIGH"], ["xhigh", top], ["max", top]] as const) {
         const request = req({ model, reasoning_effort: effort });
         const info = parseModelName(request.model);

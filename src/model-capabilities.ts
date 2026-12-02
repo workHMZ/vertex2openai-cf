@@ -48,11 +48,13 @@ const NO_MINIMAL_THINKING_LEVEL = new Set([
 ]);
 
 /**
- * Gemini 4 Hydrogen, Carbon and Argon API restrictions documented by Google
- * Cloud: thinkingLevel rejects MINIMAL, custom sampling is ignored,
+ * Gemini 4 Neon, Hydrogen, Carbon and Argon API restrictions documented by
+ * Google Cloud: thinkingLevel rejects MINIMAL, custom sampling is ignored,
  * penalties 400, and candidateCount is fixed at 1.
  */
 const GEMINI_4_RESTRICTED_MODELS = new Set([
+  "gemini-4-neon",
+  "gemini-4-neon-cyber-permissive",
   "gemini-4-hydrogen",
   "gemini-4-carbon",
   "gemini-4-carbon-cyber-permissive",
@@ -61,10 +63,15 @@ const GEMINI_4_RESTRICTED_MODELS = new Set([
 ]);
 
 /**
- * Models that accept `thinkingLevel: "XHIGH"` (verified against the live API,
- * 2026-11-16). Everywhere else XHIGH folds down to HIGH.
+ * Models that accept `thinkingLevel: "XHIGH"` (Hydrogen verified against the
+ * live API 2026-11-16, Neon 2026-12-02; the allowlisted Neon cyber-permissive
+ * variant per Google's Neon guide). Everywhere else XHIGH folds down to HIGH.
  */
-const XHIGH_THINKING_LEVEL = new Set(["gemini-4-hydrogen"]);
+const XHIGH_THINKING_LEVEL = new Set([
+  "gemini-4-neon",
+  "gemini-4-neon-cyber-permissive",
+  "gemini-4-hydrogen",
+]);
 
 /**
  * Models that reject `frequencyPenalty` / `presencePenalty` with

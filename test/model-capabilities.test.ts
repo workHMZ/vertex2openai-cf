@@ -118,8 +118,10 @@ describe("getModelCapabilities", () => {
     assert.equal(getModelCapabilities("gemini-3.1-pro-preview").supportsPenalties, true);
   });
 
-  test("Gemini 4 Hydrogen, Carbon and Argon apply their documented restrictions without changing future models", () => {
+  test("Gemini 4 Neon, Hydrogen, Carbon and Argon apply their documented restrictions without changing future models", () => {
     for (const model of [
+      "gemini-4-neon",
+      "gemini-4-neon-cyber-permissive",
       "gemini-4-hydrogen",
       "gemini-4-carbon",
       "gemini-4-carbon-cyber-permissive",
@@ -137,7 +139,7 @@ describe("getModelCapabilities", () => {
       assert.equal(resolveThinkingLevel("minimal", caps), "LOW", model);
       assert.equal(resolveThinkingLevel("medium", caps), "MEDIUM", model);
       assert.equal(resolveThinkingLevel("high", caps), "HIGH", model);
-      const top = model === "gemini-4-hydrogen" ? "XHIGH" : "HIGH";
+      const top = /^gemini-4-(neon|hydrogen)/.test(model) ? "XHIGH" : "HIGH";
       assert.equal(caps.supportsXHighThinkingLevel, top === "XHIGH", model);
       assert.equal(resolveThinkingLevel("xhigh", caps), top, model);
       assert.equal(resolveThinkingLevel("max", caps), top, model);
@@ -208,8 +210,9 @@ describe("bundled model list", () => {
     }
   });
 
-  test("includes Gemini 4 Hydrogen, Carbon and Argon alongside the GA Gemini 3 flash series", () => {
+  test("includes Gemini 4 Neon, Hydrogen, Carbon and Argon alongside the GA Gemini 3 flash series", () => {
     for (const id of [
+      "gemini-4-neon",
       "gemini-4-hydrogen",
       "gemini-4-carbon",
       "gemini-4-argon",
