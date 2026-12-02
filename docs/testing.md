@@ -1,6 +1,34 @@
 # Validation and performance history
 
-This record preserves measurements from v2.0.0 through v2.1.5. **Wall time, local CPU and Cloudflare CPU are different measurements.** Historical values are not a controlled cross-version benchmark. See the [README](../README.md#deploy) for current deployment guidance.
+This record preserves measurements from v2.0.0 through v2.1.6. **Wall time, local CPU and Cloudflare CPU are different measurements.** Historical values are not a controlled cross-version benchmark. See the [README](../README.md#deploy) for current deployment guidance.
+
+## Gemini 4 Neon compatibility, v2.1.6 — 2026-12-02
+
+The compatibility release passed `npm run verify`: **296/296 unit tests**, with **99.84% line**, **93.63% branch** and **100% function** coverage. Deployment build (`wrangler deploy --dry-run`): **84.29 KiB**, **19.74 KiB gzipped**. Regression coverage extends the Gemini 4 suites to `gemini-4-neon` and the allowlisted `gemini-4-neon-cyber-permissive`: capability flags, `/v1/models` advertisement (`gemini-4-neon` only, raising the service-account list from 75 to 81 variants), `XHIGH` for `xhigh`/`max`/`-max` on Neon and Hydrogen only (other models still fold to `HIGH`), `LOW` clamping for `none`/`minimal`/`-nothinking`, removal of unsupported sampling/penalty/`n=1` fields on both routes, local 400 rejection of `n != 1`, and native `CONTINUATION` reporting.
+
+Direct native probes against `gemini-4-neon` in `global` before patching confirmed the documented restrictions:
+
+| Probe | Result |
+| --- | --- |
+| No `thinkingConfig` | HTTP 200 · `NEON_OK` · thinking tokens reported (documented default `HIGH`) |
+| `thinkingLevel: "LOW"` / `"MEDIUM"` / `"HIGH"` / `"XHIGH"` | HTTP 200 · `NEON_OK` |
+| `thinkingLevel: "MINIMAL"` | HTTP 400 · `Thinking level is unsupported: THINKING_LEVEL_MINIMAL` |
+| `thinkingBudget` | HTTP 400 · `Thinking budget is not supported for this model` |
+| `frequencyPenalty` / `presencePenalty` | HTTP 400 · `Penalty is not enabled for this model` |
+| `temperature` / `topP` / `topK` | HTTP 200 (documented as ignored) |
+| `gemini-4-neon-cyber-permissive` | HTTP 404 for a project outside the allowlist; kept unadvertised |
+
+Real upstream checks ran on Linux with Node 24.22.3 and an existing gcloud login against `gemini-4-neon` in `global`, using the patched converters:
+
+| API route | Scenarios | Result |
+| --- | ---: | --- |
+| Project-scoped native GenerateContent | 7 | All passed (6.40–28.92 s per scenario) |
+| Project-scoped OpenAI compatibility | 7 | All passed (2.11–6.90 s per scenario) |
+| **Total** | **14** | **14 passed, 0 failed; 16 HTTP requests, no retries (1 min 57 s)** |
+
+Each route covered parameter filtering with `reasoning_effort: "none"` (`LOW`), `-nothinking` streaming, `-max` (`XHIGH`), JSON Schema output, a signed function-call round trip, and streaming/non-streaming Responses conversion. No production deployment was performed for this validation.
+
+Run the reproducible converter checks with `npm run test:neon:gcloud`; see [test instructions](../test/README.md#gemini-4-checks-with-an-existing-gcloud-login). `gemini-4-neon` keeps the upstream default (`HIGH`) when no effort is given, clamps `none`/`minimal`/`-nothinking` to `LOW`, and maps `xhigh`/`max`/`-max` to `XHIGH`. The cyber-permissive variant follows the same rules per Google's guide but was not callable from the test project. These results do **not** validate Express-key credentials, image/document input, or long decode on Neon. See [Google's Neon guide](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-neon).
 
 ## Gemini 4 Hydrogen compatibility, v2.1.5 — 2026-11-16
 
