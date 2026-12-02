@@ -12,6 +12,7 @@ if (!(crypto.subtle as { timingSafeEqual?: unknown }).timingSafeEqual) {
 
 const worker = (await import("../src/index")).default;
 import { loadModelsConfig } from "../src/handlers/models";
+import { MAX_REQUEST_BODY_BYTES } from "../src/validation";
 import { STREAM_START_TIMEOUT_MS } from "../src/vertex/dispatch";
 import type { Env } from "../src/types";
 
@@ -173,32 +174,94 @@ describe("Gemini 4 Neon, Hydrogen, Carbon and Argon compatibility", () => {
 });
 
 describe("request shape validation", () => {
-  test("invalid JSON shapes return 400 before calling Vertex", async () => {
-    stubFetch([OK_VERTEX]);
+  test("invalid JSON shapes return 400 before calling Vertex or OAuth", async () => {
+    let oauthCalls = 0;
+    const sa = JSON.parse(SA_JSON);
+    sa.client_email = "unreached-validation@my-project.iam.gserviceaccount.com";
+    const saEnv: Env = { API_KEY: ENV.API_KEY, GOOGLE_CREDENTIALS_JSON: JSON.stringify(sa) };
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (String(input).startsWith("https://oauth2.googleapis.com/token")) oauthCalls++;
+      return OK_VERTEX();
+    }) as typeof globalThis.fetch;
+
     for (const path of ["/v1/chat/completions", "/v1/responses"]) {
       const responses = path.endsWith("responses");
       const field = responses ? "input" : "messages";
-      const valid = { model: "gemini-3.8-flash", [field]: [{ role: "user", content: "hi" }] };
+      const valid = { model: "[PAY] gemini-3.8-flash", [field]: [{ role: "user", content: "hi" }] };
       const bodies = [null, [], 1, "hello", { ...valid, stream: "false" },
         { ...valid, [field]: {} }, { ...valid, [field]: [null] },
         { ...valid, [field]: [{ role: "invalid", content: "hi" }] },
         { ...valid, [field]: [{ role: ["user"], content: "hi" }] },
         ...[1, [null], [{ type: "text", text: 1 }], [{ type: "image_url", image_url: null }], [{ type: "audio" }]].map(content => ({ ...valid, [field]: [{ role: "user", content }] })),
         { ...valid, tools: {} }, { ...valid, tools: [null] },
-        ...(responses ? [{ ...valid, instructions: [] }, { ...valid, input: [{ type: "function_call", arguments: {} }] }, { ...valid, input: [{ role: "assistant", content: [{ type: "refusal", refusal: 1 }] }] }] : [
+        ...(responses ? [
+          { ...valid, instructions: [] },
+          { ...valid, reasoning: "high" },
+          { ...valid, reasoning: { effort: 123 } },
+          { ...valid, text: "plain" },
+          { ...valid, text: { format: "json_object" } },
+          { ...valid, tools: [{ type: "function" }] },
+          { ...valid, tools: [{ type: "function", name: "   " }] },
+          { ...valid, input: [{ type: "function_call", name: "f", arguments: "{}" }] },
+          { ...valid, input: [{ type: "function_call", call_id: "c1", arguments: {} }] },
+          { ...valid, input: [{ type: "function_call", call_id: "c1", name: "", arguments: "{}" }] },
+          { ...valid, input: [{ type: "function_call_output", output: "ok" }] },
+          { ...valid, input: [{ type: "function_call_output", call_id: "  ", output: "ok" }] },
+          { ...valid, input: [{ role: "assistant", content: [{ type: "refusal", refusal: 1 }] }] },
+        ] : [
+          { ...valid, reasoning_effort: 123 },
+          { ...valid, response_format: "json_object" },
+          { ...valid, stream_options: "include" },
+          { ...valid, stream_options: { include_usage: "yes" } },
+          { ...valid, tools: [{ type: "function" }] },
+          { ...valid, tools: [{ type: "function", function: { name: "" } }] },
           { ...valid, messages: [{ role: "assistant", content: null, tool_calls: {} }] },
           { ...valid, messages: [{ role: "assistant", content: null, tool_calls: [null] }] },
           { ...valid, messages: [{ role: "assistant", content: null, tool_calls: [{ function: { name: "f", arguments: {} } }] }] },
+          { ...valid, messages: [{ role: "assistant", content: null, tool_calls: [{ function: { name: "  ", arguments: "{}" } }] }] },
         ]),
       ];
       for (const body of bodies) {
-        const res = await call(path, { method: "POST", headers: authed(), body: JSON.stringify(body) });
+        const res = await call(path, { method: "POST", headers: authed(), body: JSON.stringify(body) }, saEnv);
         assert.equal(res.status, 400, `${path}: ${JSON.stringify(body)}`);
         assert.equal(res.headers.get("Access-Control-Allow-Origin"), "*");
         assert.equal((await res.json() as { error: { type: string } }).error.type, "invalid_request_error");
       }
     }
+    assert.equal(oauthCalls, 0);
     assert.equal(calls.length, 0);
+  });
+
+  test("valid optional fields and null sentinels pass validation", async () => {
+    stubFetch([OK_VERTEX]);
+    const chatRes = await call("/v1/chat/completions", {
+      method: "POST",
+      headers: authed(),
+      body: JSON.stringify({
+        model: "gemini-3.8-flash",
+        messages: [{ role: "user", content: "hi" }],
+        reasoning_effort: null,
+        response_format: { type: "json_object" },
+        stream_options: { include_usage: true },
+        tools: [{ type: "function", function: { name: "fn" } }],
+      }),
+    });
+    assert.equal(chatRes.status, 200);
+
+    stubFetch([OK_VERTEX]);
+    const respRes = await call("/v1/responses", {
+      method: "POST",
+      headers: authed(),
+      body: JSON.stringify({
+        model: "gemini-3.8-flash",
+        input: "hi",
+        reasoning: null,
+        text: { format: null },
+        tools: [{ type: "web_search_preview" }],
+      }),
+    });
+    assert.equal(respRes.status, 200);
   });
 
   test("valid Responses history accepts text, image, reasoning, refusal and tool items", async () => {
@@ -291,9 +354,11 @@ describe("authentication", () => {
     assert.equal((await call("/v1/models")).status, 401);
   });
 
-  test("rejects a non-Bearer header", async () => {
-    const res = await call("/v1/models", { headers: { Authorization: "secret-key" } });
-    assert.equal(res.status, 401);
+  test("rejects a non-Bearer or blank-Bearer header", async () => {
+    for (const Authorization of ["secret-key", "Bearer   ", "Basic abc"]) {
+      const res = await call("/v1/models", { headers: { Authorization } });
+      assert.equal(res.status, 401, Authorization);
+    }
   });
 
   test("rejects a wrong key", async () => {
@@ -301,17 +366,27 @@ describe("authentication", () => {
     assert.equal(res.status, 401);
   });
 
-  test("fails closed when API_KEY is unset", async () => {
-    const res = await call(
-      "/v1/models",
-      { headers: { Authorization: "Bearer anything" } },
-      { ...ENV, API_KEY: "" } as Env
-    );
-    assert.equal(res.status, 401);
+  test("fails closed with 500 when API_KEY is unset or whitespace-only", async () => {
+    for (const API_KEY of ["", "   \t\n  "]) {
+      const res = await call(
+        "/v1/models",
+        { headers: { Authorization: "Bearer anything" } },
+        { ...ENV, API_KEY } as Env
+      );
+      assert.equal(res.status, 500);
+      assert.equal((await res.json() as { error: { type: string } }).error.type, "server_error");
+    }
   });
 
-  test("accepts the configured key", async () => {
-    assert.equal((await call("/v1/models", { headers: authed() })).status, 200);
+  test("accepts case-insensitive Bearer schemes and trims configured API_KEY", async () => {
+    for (const Authorization of ["Bearer secret-key", "bearer secret-key", "  BEARER   secret-key  "]) {
+      const res = await call(
+        "/v1/models",
+        { headers: { Authorization } },
+        { ...ENV, API_KEY: "  secret-key\n" }
+      );
+      assert.equal(res.status, 200, Authorization);
+    }
   });
 });
 
@@ -476,7 +551,8 @@ describe("POST /v1/chat/completions", () => {
       }),
     });
 
-    assert.equal(res.headers.get("Content-Type"), "text/event-stream");
+    assert.equal(res.headers.get("Content-Type"), "text/event-stream; charset=utf-8");
+    assert.equal(res.headers.get("Cache-Control"), "no-cache, no-transform");
     assert.ok(calls[0].url.endsWith(":streamGenerateContent?alt=sse"), calls[0].url);
     assert.ok((await res.text()).trimEnd().endsWith("data: [DONE]"));
   });
@@ -881,7 +957,8 @@ describe("POST /v1/responses", () => {
       }),
     });
 
-    assert.equal(res.headers.get("Content-Type"), "text/event-stream");
+    assert.equal(res.headers.get("Content-Type"), "text/event-stream; charset=utf-8");
+    assert.equal(res.headers.get("Cache-Control"), "no-cache, no-transform");
     const text = await res.text();
     assert.match(text, /event: response\.created/);
     assert.match(text, /event: response\.output_text\.delta/);
@@ -996,18 +1073,31 @@ describe("failure paths", () => {
     assert.match(await message(res), /VERTEX_EXPRESS_API_KEY/);
   });
 
-  test("a failed token exchange is reported, not thrown", async () => {
+  test("a failed token exchange returns a redacted 500 and logs structured details", async () => {
     // A different client_email so the token cache from other tests is not hit.
     const sa = JSON.parse(SA_JSON);
     sa.client_email = "broken@my-project.iam.gserviceaccount.com";
-    globalThis.fetch = (async () =>
-      new Response('{"error":"invalid_grant"}', { status: 400 })) as typeof fetch;
-    const res = await post("/v1/chat/completions", chatBody("[PAY] gemini-3.8-flash"), {
-      API_KEY: "secret-key",
-      GOOGLE_CREDENTIALS_JSON: JSON.stringify(sa),
-    });
-    assert.equal(res.status, 500);
-    assert.match(await message(res), /invalid_grant/);
+    const logged: string[] = [];
+    const origError = console.error;
+    console.error = (...args: unknown[]) => logged.push(String(args[0]));
+    try {
+      globalThis.fetch = (async () =>
+        new Response('{"error":"invalid_grant"}', { status: 400 })) as typeof fetch;
+      const res = await post("/v1/chat/completions", chatBody("[PAY] gemini-3.8-flash"), {
+        API_KEY: "secret-key",
+        GOOGLE_CREDENTIALS_JSON: JSON.stringify(sa),
+      });
+      assert.equal(res.status, 500);
+      const clientMsg = await message(res);
+      assert.equal(clientMsg, "Upstream service-account authentication failed.");
+      assert.ok(!clientMsg.includes("broken@my-project"));
+      assert.ok(!clientMsg.includes("invalid_grant"));
+      const entry = JSON.parse(logged.at(-1)!);
+      assert.equal(entry.event, "credential_auth_failed");
+      assert.match(entry.error, /invalid_grant/);
+    } finally {
+      console.error = origError;
+    }
   });
 
   test("a streaming reply without a body tries the next key", async () => {
@@ -1020,17 +1110,29 @@ describe("failure paths", () => {
     assert.equal(res.status, 200);
   });
 
-  test("an unexpected exception becomes a 500 with CORS", async () => {
-    const env = new Proxy({ API_KEY: "secret-key" } as Env, {
-      get(target, key) {
-        if (key === "VERTEX_EXPRESS_API_KEY") throw new Error("binding exploded");
-        return target[key as keyof Env];
-      },
-    });
-    const res = await post("/v1/chat/completions", chatBody(), env);
-    assert.equal(res.status, 500);
-    assert.equal(res.headers.get("Access-Control-Allow-Origin"), "*");
-    assert.match(await message(res), /binding exploded/);
+  test("an unexpected exception becomes a redacted 500 with CORS", async () => {
+    const logged: string[] = [];
+    const origError = console.error;
+    console.error = (...args: unknown[]) => logged.push(String(args[0]));
+    try {
+      const env = new Proxy({ API_KEY: "secret-key" } as Env, {
+        get(target, key) {
+          if (key === "VERTEX_EXPRESS_API_KEY") throw new Error("binding exploded");
+          return target[key as keyof Env];
+        },
+      });
+      const res = await post("/v1/chat/completions", chatBody(), env);
+      assert.equal(res.status, 500);
+      assert.equal(res.headers.get("Access-Control-Allow-Origin"), "*");
+      const clientMsg = await message(res);
+      assert.equal(clientMsg, "Internal server error");
+      assert.ok(!clientMsg.includes("binding exploded"));
+      const entry = JSON.parse(logged.at(-1)!);
+      assert.equal(entry.event, "unhandled_error");
+      assert.match(entry.error, /binding exploded/);
+    } finally {
+      console.error = origError;
+    }
   });
 });
 
@@ -1116,5 +1218,343 @@ describe("a Vertex stream that never starts", () => {
     assert.equal(signal.aborted, false);
     release();
     assert.equal((await pending).status, 200);
+  });
+});
+
+
+describe("request body size limits, cancellation, SA 401 eviction and error redaction", () => {
+  test("rejects oversized Content-Length headers with 413 on both endpoints", async () => {
+    stubFetch([OK_VERTEX]);
+    for (const path of ["/v1/chat/completions", "/v1/responses"]) {
+      const res = await call(path, {
+        method: "POST",
+        headers: authed({ "Content-Length": String(MAX_REQUEST_BODY_BYTES + 1) }),
+        body: "{}",
+      });
+      assert.equal(res.status, 413, path);
+      const err = (await res.json() as { error: { type: string; code: number } }).error;
+      assert.equal(err.type, "invalid_request_error");
+      assert.equal(err.code, 413);
+    }
+    assert.equal(calls.length, 0);
+  });
+
+  test("cancels chunked streams exceeding MAX_REQUEST_BODY_BYTES and returns 413", async () => {
+    const chunk = new Uint8Array(1024 * 1024).fill(0x20); // 1 MiB of spaces
+    let emitted = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        emitted++;
+        controller.enqueue(chunk);
+        if (emitted >= 60) controller.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    const req = new Request("https://adapter.example/v1/chat/completions", {
+      method: "POST",
+      headers: authed(),
+      body: stream,
+      duplex: "half",
+    } as RequestInit);
+    const res = await worker.fetch(req, ENV);
+    assert.equal(res.status, 413);
+    assert.equal(cancelled, true);
+    assert.ok(emitted <= 52, `stopped reading early after ${emitted} chunks`);
+  });
+
+  test("returns 400 on missing or broken request body streams", async () => {
+    for (const path of ["/v1/chat/completions", "/v1/responses"]) {
+      const emptyRes = await call(path, { method: "POST", headers: authed() });
+      assert.equal(emptyRes.status, 400, path);
+
+      const broken = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.error(new Error("client socket reset"));
+        },
+      });
+      const brokenReq = new Request(`https://adapter.example${path}`, {
+        method: "POST",
+        headers: authed(),
+        body: broken,
+        duplex: "half",
+      } as RequestInit);
+      const brokenRes = await worker.fetch(brokenReq, ENV);
+      assert.equal(brokenRes.status, 400, path);
+    }
+  });
+
+  test("client disconnect aborts upstream fetch and prevents cross-credential retries", async () => {
+    const multiEnv: Env = { API_KEY: "secret-key", VERTEX_EXPRESS_API_KEY: "k1,k2" };
+
+    // 1. Already-aborted signal never touches fetch.
+    stubFetch([OK_VERTEX]);
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preRes = await worker.fetch(
+      new Request("https://adapter.example/v1/chat/completions", {
+        method: "POST",
+        headers: authed(),
+        body: JSON.stringify({ model: "gemini-3.8-flash", messages: [{ role: "user", content: "hi" }] }),
+        signal: preAborted.signal,
+      }),
+      multiEnv
+    );
+    assert.equal(preRes.status, 499);
+    assert.equal(calls.length, 0);
+
+    // 2. Disconnect during streaming or non-streaming wait aborts fetch and skips k2.
+    for (const stream of [false, true]) {
+      const seenSignals: AbortSignal[] = [];
+      globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        seenSignals.push(init!.signal!);
+        return new Promise<Response>((_, reject) => {
+          init!.signal!.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+        });
+      }) as typeof fetch;
+
+      const controller = new AbortController();
+      const pending = worker.fetch(
+        new Request("https://adapter.example/v1/responses", {
+          method: "POST",
+          headers: authed(),
+          body: JSON.stringify({ model: "gemini-3.8-flash", input: "hi", stream }),
+          signal: controller.signal,
+        }),
+        multiEnv
+      );
+      while (seenSignals.length === 0) await new Promise((r) => setImmediate(r));
+      controller.abort();
+      const res = await pending;
+      assert.equal(res.status, 499);
+      assert.equal(seenSignals.length, 1, "must not retry second credential after client disconnect");
+      assert.equal(seenSignals[0].aborted, true);
+    }
+
+    // 3. Disconnect during SA OAuth token exchange returns 499 without logging auth failure.
+    const sa = JSON.parse(SA_JSON);
+    sa.client_email = "cancel-during-oauth@my-project.iam.gserviceaccount.com";
+    let oauthSignal: AbortSignal | undefined;
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      oauthSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_, reject) => {
+        setTimeout(() => reject(new Error("aborted oauth")), 0);
+      });
+    }) as typeof fetch;
+    const oauthController = new AbortController();
+    const oauthPending = worker.fetch(
+      new Request("https://adapter.example/v1/chat/completions", {
+        method: "POST",
+        headers: authed(),
+        body: JSON.stringify({ model: "[PAY] gemini-3.8-flash", messages: [{ role: "user", content: "hi" }] }),
+        signal: oauthController.signal,
+      }),
+      { API_KEY: "secret-key", GOOGLE_CREDENTIALS_JSON: JSON.stringify(sa) }
+    );
+    while (!oauthSignal) await new Promise((r) => setImmediate(r));
+    oauthController.abort();
+    assert.equal((await oauthPending).status, 499);
+
+    // 4. Disconnect while OAuth resolves cleanly still skips Vertex call.
+    const sa2 = JSON.parse(SA_JSON);
+    sa2.client_email = "cancel-after-oauth@my-project.iam.gserviceaccount.com";
+    let releaseOauth!: () => void;
+    let vertexReached = false;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (String(input).startsWith("https://oauth2.googleapis.com/token")) {
+        await new Promise<void>((r) => (releaseOauth = r));
+        return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }));
+      }
+      vertexReached = true;
+      return OK_VERTEX();
+    }) as typeof fetch;
+    const afterOauthCtrl = new AbortController();
+    const afterOauthPending = worker.fetch(
+      new Request("https://adapter.example/v1/chat/completions", {
+        method: "POST",
+        headers: authed(),
+        body: JSON.stringify({ model: "[PAY] gemini-3.8-flash", messages: [{ role: "user", content: "hi" }] }),
+        signal: afterOauthCtrl.signal,
+      }),
+      { API_KEY: "secret-key", GOOGLE_CREDENTIALS_JSON: JSON.stringify(sa2) }
+    );
+    while (!releaseOauth) await new Promise((r) => setImmediate(r));
+    afterOauthCtrl.abort();
+    releaseOauth();
+    assert.equal((await afterOauthPending).status, 499);
+    assert.equal(vertexReached, false);
+  });
+
+  test("evicts cached Service Account token on upstream 401 and falls back to next SA", async () => {
+    const sa1 = JSON.parse(SA_JSON);
+    sa1.client_email = "evict1@my-project.iam.gserviceaccount.com";
+    const sa2 = JSON.parse(SA_JSON);
+    sa2.client_email = "evict2@my-project.iam.gserviceaccount.com";
+
+    let oauthCount = 0;
+    let vertexCount = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("https://oauth2.googleapis.com/token")) {
+        oauthCount++;
+        return new Response(JSON.stringify({ access_token: `tok-${oauthCount}`, expires_in: 3600 }));
+      }
+      vertexCount++;
+      if (vertexCount === 1) {
+        return new Response('{"error":"token revoked for projects/secret-proj-123"}', { status: 401 });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch;
+
+    const envTwoSa: Env = {
+      API_KEY: "secret-key",
+      GOOGLE_CREDENTIALS_JSON: `${JSON.stringify(sa1)},${JSON.stringify(sa2)}`,
+    };
+
+    const res = await call("/v1/chat/completions", {
+      method: "POST",
+      headers: authed(),
+      body: JSON.stringify({ model: "[PAY] gemini-3.8-flash", messages: [{ role: "user", content: "hi" }] }),
+    }, envTwoSa);
+    assert.equal(res.status, 200);
+    assert.equal(oauthCount, 2);
+
+    // Calling again with only sa1 must re-fetch OAuth because its token was evicted on 401.
+    const resSingle = await call("/v1/chat/completions", {
+      method: "POST",
+      headers: authed(),
+      body: JSON.stringify({ model: "[PAY] gemini-3.8-flash", messages: [{ role: "user", content: "hi" }] }),
+    }, { API_KEY: "secret-key", GOOGLE_CREDENTIALS_JSON: JSON.stringify(sa1) });
+    assert.equal(resSingle.status, 200);
+    assert.equal(oauthCount, 3);
+  });
+
+  test("bounds upstream error body reads to 4 KiB and redacts project IDs and SA emails", async () => {
+    let chunksPulled = 0;
+    let cancelled = false;
+    const prefix = "Permission denied on projects/my-real-gcp-project-999 for caller leak@my-real-gcp-project.iam.gserviceaccount.com: ";
+    const bigChunk = new TextEncoder().encode(prefix + "x".repeat(3000));
+
+    globalThis.fetch = (async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            chunksPulled++;
+            controller.enqueue(bigChunk);
+            if (chunksPulled >= 10) controller.close();
+          },
+          cancel() {
+            cancelled = true;
+          },
+        }),
+        { status: 403 }
+      )) as typeof fetch;
+
+    const res = await call("/v1/chat/completions", {
+      method: "POST",
+      headers: authed(),
+      body: JSON.stringify({ model: "gemini-3.8-flash", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(res.status, 502);
+    assert.equal(cancelled, true);
+    assert.ok(chunksPulled <= 3, `stopped reading early after ${chunksPulled} chunks`);
+    const msg = (await res.json() as { error: { message: string } }).error.message;
+    assert.match(msg, /projects\/<redacted>/);
+    assert.match(msg, /<redacted-service-account>/);
+    assert.ok(!msg.includes("my-real-gcp-project"));
+    assert.ok(msg.length <= 530);
+
+    // Bodyless or mid-stream-errored upstream error responses also succeed cleanly.
+    for (const badResp of [
+      () => new Response(null, { status: 502 }),
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(new TextEncoder().encode("partial upstream error"));
+              c.error(new Error("upstream socket reset"));
+            },
+          }),
+          { status: 502 }
+        ),
+    ]) {
+      globalThis.fetch = (async () => badResp()) as typeof fetch;
+      const errRes = await call("/v1/chat/completions", {
+        method: "POST",
+        headers: authed(),
+        body: JSON.stringify({ model: "gemini-3.8-flash", messages: [{ role: "user", content: "hi" }] }),
+      });
+      assert.equal(errRes.status, 502);
+    }
+  });
+
+  test("returns 400 without OAuth exchange or credential retries on empty messages or malformed data URLs", async () => {
+    const freshSa = JSON.parse(SA_JSON);
+    freshSa.client_email = "never-called-on-bad-payload@my-project.iam.gserviceaccount.com";
+    const saOnlyEnv: Env = {
+      API_KEY: "secret-key",
+      GOOGLE_CREDENTIALS_JSON: JSON.stringify(freshSa),
+    };
+    stubFetch([OK_VERTEX]);
+
+    for (const [path, payload] of [
+      ["/v1/chat/completions", { model: "[PAY] gemini-3.8-flash", messages: [{ role: "user", content: "" }] }],
+      [
+        "/v1/chat/completions",
+        {
+          model: "[PAY] gemini-3.1-flash-image",
+          messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,!!!" } }] }],
+        },
+      ],
+      ["/v1/responses", { model: "[PAY] gemini-3.8-flash", input: "" }],
+      ["/v1/responses", { model: "[PAY] gemini-3.8-flash", instructions: "   " }],
+    ] as const) {
+      const res = await call(
+        path,
+        { method: "POST", headers: authed(), body: JSON.stringify(payload) },
+        saOnlyEnv
+      );
+      assert.equal(res.status, 400, `${path}: ${JSON.stringify(payload)}`);
+    }
+    assert.equal(calls.length, 0);
+  });
+
+  test("forwards stream_options.include_usage to the native Vertex stream transformer", async () => {
+    const sseFrame =
+      'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}\n\n';
+
+    stubFetch([() => new Response(sseFrame, { headers: { "Content-Type": "text/event-stream" } })]);
+    const omitted = await call("/v1/chat/completions", {
+      method: "POST",
+      headers: authed(),
+      body: JSON.stringify({
+        model: "gemini-3.8-flash",
+        messages: [{ role: "user", content: "hi" }],
+        stream: true,
+        stream_options: { include_usage: false },
+      }),
+    });
+    assert.equal(omitted.status, 200);
+    assert.ok(!(await omitted.text()).includes('"usage"'));
+
+    stubFetch([() => new Response(sseFrame, { headers: { "Content-Type": "text/event-stream" } })]);
+    const included = await call("/v1/chat/completions", {
+      method: "POST",
+      headers: authed(),
+      body: JSON.stringify({
+        model: "gemini-3.8-flash",
+        messages: [{ role: "user", content: "hi" }],
+        stream: true,
+        stream_options: { include_usage: true },
+      }),
+    });
+    assert.equal(included.status, 200);
+    assert.match(await included.text(), /"usage":\{"prompt_tokens":5/);
   });
 });

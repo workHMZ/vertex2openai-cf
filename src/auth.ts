@@ -21,21 +21,29 @@ export async function authenticateRequest(
     );
   }
 
-  if (!authHeader.startsWith("Bearer ")) {
+  const match = /^\s*Bearer\s+(.+?)\s*$/i.exec(authHeader);
+  const token = match?.[1].trim();
+  if (!token) {
     return jsonError(
       401,
       "Invalid API key format. Use 'Authorization: Bearer YOUR_API_KEY'."
     );
   }
 
-  if (!env.API_KEY) {
-    // Fail closed: an unset secret must never mean "allow everyone".
-    console.error("API_KEY is not configured; rejecting request.");
-    return jsonError(401, "Invalid API key.");
+  const configuredKey = env.API_KEY?.trim();
+  if (!configuredKey) {
+    // Fail closed: an unset or whitespace-only secret must never mean "allow everyone".
+    console.error(
+      JSON.stringify({
+        level: "error",
+        event: "auth_config_error",
+        message: "API_KEY is not configured; rejecting request.",
+      })
+    );
+    return jsonError(500, "Server API_KEY is not configured.", "server_error");
   }
 
-  const token = authHeader.slice(7);
-  if (!(await secureCompare(token, env.API_KEY))) {
+  if (!(await secureCompare(token, configuredKey))) {
     return jsonError(401, "Invalid API key.");
   }
 

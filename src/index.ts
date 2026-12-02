@@ -75,9 +75,15 @@ export default {
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      console.error(`Unhandled error: ${msg}`);
+      console.error(
+        JSON.stringify({
+          level: "error",
+          event: "unhandled_error",
+          error: msg,
+        })
+      );
       return withCORS(
-        jsonError(500, `Internal server error: ${msg}`, "server_error")
+        jsonError(500, "Internal server error", "server_error")
       );
     }
   },

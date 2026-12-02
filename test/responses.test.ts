@@ -9,8 +9,18 @@ import {
   convertTextFormat,
   buildOutputItems,
 } from "../src/converters/responses";
-import { createResponsesStreamTransformer } from "../src/converters/responses-streaming";
-import { parseModelName, buildGenerationConfig } from "../src/converters/request";
+import {
+  createResponsesStreamTransformer,
+  createResponsesStreamSink,
+} from "../src/converters/responses-streaming";
+import {
+  parseModelName,
+  buildGenerationConfig,
+  convertMessagesToVertex,
+  buildOpenAICompatibleBody,
+} from "../src/converters/request";
+import { processVertexResponse, processOpenAIResponse } from "../src/converters/response";
+import { createVertexStreamTransformer } from "../src/converters/streaming";
 import type { OpenAIResponse, ResponsesRequest } from "../src/types";
 
 const base: ResponsesRequest = { model: "gemini-3.8-flash" };
@@ -113,12 +123,57 @@ describe("responsesRequestToChat", () => {
     assert.equal(chat.messages[0].tool_calls?.[0].thought_signature, "SIG");
   });
 
-  test("serialises a non-string function_call_output", () => {
+  test("serialises a non-string function_call_output and unwraps content-part arrays", () => {
     const chat = responsesRequestToChat({
       ...base,
-      input: [{ type: "function_call_output", call_id: "a", output: { temp: 21 } }],
+      input: [
+        { type: "function_call_output", call_id: "a", output: { temp: 21 } },
+        {
+          type: "function_call_output",
+          call_id: "b",
+          output: [
+            { type: "input_text", text: "sunny, " },
+            { type: "text", text: "21C" },
+          ],
+        },
+        { type: "function_call_output", call_id: "c", output: ["Tokyo", "Osaka"] },
+      ],
     });
     assert.equal(chat.messages[0].content, '{"temp":21}');
+    assert.equal(chat.messages[1].content, "sunny, 21C");
+    assert.equal(chat.messages[2].content, '["Tokyo","Osaka"]');
+  });
+
+  test("merges an assistant message preamble and following function_call into one turn", () => {
+    const chat = responsesRequestToChat({
+      ...base,
+      input: [
+        { role: "user", content: "weather?" },
+        { type: "reasoning", id: "rs_1" },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Checking Tokyo." }] },
+        { type: "function_call", call_id: "c1", name: "get_weather", arguments: '{"city":"Tokyo"}' },
+        { type: "function_call_output", call_id: "c1", output: '{"temp":21}' },
+      ],
+    });
+    assert.equal(chat.messages.length, 3);
+    assert.equal(chat.messages[1].role, "assistant");
+    assert.deepEqual(chat.messages[1].content, [{ type: "text", text: "Checking Tokyo." }]);
+    assert.equal(chat.messages[1].tool_calls?.length, 1);
+
+    const contents = convertMessagesToVertex(chat.messages, { signPlaceholder: true });
+    assert.deepEqual(contents.map((c) => c.role), ["user", "model", "user"]);
+    assert.deepEqual(contents[1].parts[0], { text: "Checking Tokyo." });
+    assert.equal(contents[1].parts[1].functionCall?.name, "get_weather");
+  });
+
+  test("supports instructions-only requests on both Vertex routes when input is omitted", () => {
+    const chat = responsesRequestToChat({ ...base, instructions: "Say hi." });
+    assert.deepEqual(chat.messages, [{ role: "user", content: "Say hi." }]);
+    assert.deepEqual(convertMessagesToVertex(chat.messages), [
+      { role: "user", parts: [{ text: "Say hi." }] },
+    ]);
+    const oaBody = buildOpenAICompatibleBody(chat, parseModelName("[PAY] gemini-3.8-flash"));
+    assert.deepEqual(oaBody.messages, [{ role: "user", content: "Say hi." }]);
   });
 
   test("ignores reasoning items, which Chat Completions cannot carry", () => {
@@ -145,7 +200,14 @@ describe("responsesRequestToChat", () => {
   });
 
   test("3.1 Pro and Gemini 4 Responses minimum effort reach Vertex as LOW", () => {
-    for (const model of ["gemini-3.1-pro-preview", "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon"]) {
+    for (const model of [
+      "gemini-3.1-pro-preview",
+      "gemini-4-neon",
+      "gemini-4-neon-cyber-permissive",
+      "gemini-4-hydrogen",
+      "gemini-4-carbon",
+      "gemini-4-argon",
+    ]) {
       for (const effort of ["none", "minimal"]) {
         const chat = responsesRequestToChat({
           model, input: "hi", reasoning: { effort },
@@ -157,7 +219,12 @@ describe("responsesRequestToChat", () => {
   });
 
   test("Responses xhigh effort reaches Neon and Hydrogen as XHIGH and Carbon as HIGH", () => {
-    for (const [model, level] of [["gemini-4-neon", "XHIGH"], ["gemini-4-hydrogen", "XHIGH"], ["gemini-4-carbon", "HIGH"]] as const) {
+    for (const [model, level] of [
+      ["gemini-4-neon", "XHIGH"],
+      ["gemini-4-neon-cyber-permissive", "XHIGH"],
+      ["gemini-4-hydrogen", "XHIGH"],
+      ["gemini-4-carbon", "HIGH"],
+    ] as const) {
       const chat = responsesRequestToChat({ model, input: "hi", reasoning: { effort: "xhigh" } });
       const config = buildGenerationConfig(chat, parseModelName(chat.model));
       assert.equal(config.thinkingConfig?.thinkingLevel, level, model);
@@ -386,7 +453,7 @@ describe("chatToResponse", () => {
     assert.equal(res.status, "completed");
   });
 
-  test("reports truncation as incomplete", () => {
+  test("reports truncation and empty abnormal tool finishes as incomplete", () => {
     const res = chatToResponse(
       completion({
         choices: [
@@ -403,6 +470,26 @@ describe("chatToResponse", () => {
     assert.equal(res.status, "incomplete");
     // The spec only allows max_output_tokens / content_filter here.
     assert.deepEqual(res.incomplete_details, { reason: "max_output_tokens" });
+
+    const vertexMalformed = chatToResponse(
+      processVertexResponse(
+        { candidates: [{ finishReason: "MALFORMED_FUNCTION_CALL" }] },
+        "gemini-3.8-flash"
+      ),
+      { ...base, input: "hi" }
+    );
+    assert.equal(vertexMalformed.status, "incomplete");
+    assert.equal(vertexMalformed.incomplete_details, null);
+
+    const oaUnexpected = chatToResponse(
+      processOpenAIResponse(
+        { choices: [{ index: 0, message: { role: "assistant", content: null }, finish_reason: "UNEXPECTED_TOOL_CALL" }] },
+        "gemini-3.8-flash"
+      ),
+      { ...base, input: "hi" }
+    );
+    assert.equal(oaUnexpected.status, "incomplete");
+    assert.equal(oaUnexpected.incomplete_details, null);
   });
 
   test("echoes the request settings the spec requires on the object", () => {
@@ -617,7 +704,7 @@ describe("createResponsesStreamTransformer", () => {
     assert.equal((completed.response as { output_text: string }).output_text, "Hello");
   });
 
-  test("emits reasoning as its own item before the message", async () => {
+  test("emits reasoning with paired reasoning_text.done and matches non-streaming ReasoningItem shape", async () => {
     const events = await pumpEvents([
       chatChunk({ reasoning_content: "think" }),
       chatChunk({ content: "answer" }),
@@ -625,9 +712,64 @@ describe("createResponsesStreamTransformer", () => {
     ]);
     const types = events.map((e) => e.type);
     assert.ok(types.includes("response.reasoning_text.delta"));
+    assert.ok(types.includes("response.reasoning_text.done"));
+    assert.ok(
+      types.indexOf("response.reasoning_text.done") < types.indexOf("response.output_item.done")
+    );
     // The reasoning item closes before the message item opens.
     assert.ok(
       types.indexOf("response.output_item.done") < types.lastIndexOf("response.output_item.added")
+    );
+
+    const streamedReasoning = (events.at(-1)!.response as { output: unknown[] }).output[0] as Record<string, unknown>;
+    const nonStreamedReasoning = buildOutputItems("resp_1", { reasoning: "think", text: "answer" })[0] as unknown as Record<string, unknown>;
+    assert.deepEqual(streamedReasoning.summary, nonStreamedReasoning.summary);
+    assert.deepEqual(streamedReasoning.content, nonStreamedReasoning.content);
+    assert.equal(streamedReasoning.status, nonStreamedReasoning.status);
+  });
+
+  test("marks native and SSE MALFORMED_FUNCTION_CALL without tool calls as response.incomplete", async () => {
+    const sseEvents = await pumpEvents([chatChunk({}, "MALFORMED_FUNCTION_CALL")]);
+    assert.equal(sseEvents.at(-1)!.type, "response.incomplete");
+
+    const encoder = new TextEncoder();
+    const sink = createResponsesStreamSink({ ...base, input: "hi" }, "gemini-3.8-flash");
+    const source = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(encoder.encode('data: {"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]}\n\n'));
+        c.close();
+      },
+    });
+    const raw = await new Response(
+      source.pipeThrough(createVertexStreamTransformer("gemini-3.8-flash", sink))
+    ).text();
+    assert.match(raw, /event: response\.incomplete/);
+    assert.ok(!raw.includes("event: response.completed"));
+  });
+
+  test("streams large multi-kilobyte and multi-chunk payloads accurately without corrupting JSON", async () => {
+    const bigSingle = `data:image/png;base64,${"A".repeat(8192)}"quote"\\slash\nline`;
+    const singleEvents = await pumpEvents([chatChunk({ content: bigSingle }, "stop")]);
+    const singleFinal = singleEvents.at(-1)!.response as {
+      output_text: string;
+      output: Array<{ content: Array<{ text: string }> }>;
+    };
+    assert.equal(singleFinal.output_text, bigSingle);
+    assert.equal(singleFinal.output[0].content[0].text, bigSingle);
+    assert.equal(
+      singleEvents.find((e) => e.type === "response.output_text.done")!.text,
+      bigSingle
+    );
+
+    const partA = "X".repeat(3000);
+    const partB = "Y".repeat(3000);
+    const multiEvents = await pumpEvents([
+      chatChunk({ content: partA }),
+      chatChunk({ content: partB }, "stop"),
+    ]);
+    assert.equal(
+      (multiEvents.at(-1)!.response as { output_text: string }).output_text,
+      partA + partB
     );
   });
 
@@ -780,5 +922,39 @@ describe("responsesRequestToChat edge cases", () => {
   test("drops tool_choice shapes Chat Completions has no equivalent for", () => {
     assert.equal(convertResponsesToolChoice({ type: "allowed_tools" }), undefined);
     assert.equal(convertResponsesToolChoice({ type: "function" }), undefined);
+    assert.equal(convertResponsesToolChoice(undefined), undefined);
+  });
+
+  test("handles optional defaults across tools, text.format, and sparse input items", () => {
+    assert.deepEqual(convertResponsesTools(undefined), []);
+    assert.deepEqual(convertResponsesTools([{ type: "function", name: "ping" }]), [
+      { type: "function", function: { name: "ping" } },
+    ]);
+    assert.deepEqual(
+      convertTextFormat({ format: { type: "json_schema", description: "desc" } }),
+      { type: "json_schema", json_schema: { name: "response", description: "desc" } }
+    );
+
+    const chat = responsesRequestToChat({
+      ...base,
+      top_p: 0.8,
+      input: [
+        { role: "unknown" },
+        {
+          role: "user",
+          content: [
+            { type: "input_text" },
+            { type: "image_url", image_url: {} },
+            { type: "refusal" },
+            { type: "other" },
+          ],
+        },
+        { type: "function_call", id: "fallback_id" },
+        { type: "function_call_output" },
+      ],
+    });
+    assert.equal(chat.top_p, 0.8);
+    assert.equal(chat.messages[1].tool_calls?.[0].id, "fallback_id");
+    assert.equal(chat.messages[2].content, '""');
   });
 });

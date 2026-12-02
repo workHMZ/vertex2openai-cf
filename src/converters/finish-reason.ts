@@ -34,19 +34,61 @@ const FINISH_REASON_MAP: Record<string, OpenAIFinishReason> = {
   IMAGE_SAFETY: "content_filter",
   IMAGE_PROHIBITED_CONTENT: "content_filter",
   IMAGE_RECITATION: "content_filter",
-  MALFORMED_FUNCTION_CALL: "tool_calls",
-  UNEXPECTED_TOOL_CALL: "tool_calls",
 };
+
+const ABNORMAL_TOOL_REASONS = new Set([
+  "MALFORMED_FUNCTION_CALL",
+  "UNEXPECTED_TOOL_CALL",
+]);
+
+/**
+ * Non-enumerable marker attached to a Chat choice when upstream aborted a tool
+ * call attempt (e.g. MALFORMED_FUNCTION_CALL / UNEXPECTED_TOOL_CALL) with zero
+ * tool calls. Invisible to JSON.stringify on /v1/chat/completions, while
+ * letting /v1/responses surface `status: "incomplete"` rather than silently
+ * succeeding with empty output.
+ */
+const ABNORMAL_TOOL_FINISH = Symbol("abnormalToolFinish");
+
+export function isAbnormalToolFinishReason(
+  reason: string | null | undefined
+): boolean {
+  return (
+    typeof reason === "string" && ABNORMAL_TOOL_REASONS.has(reason.toUpperCase())
+  );
+}
+
+export function markAbnormalToolFinish<T extends object>(target: T): T {
+  Object.defineProperty(target, ABNORMAL_TOOL_FINISH, {
+    value: true,
+    enumerable: false,
+  });
+  return target;
+}
+
+export function hasAbnormalToolFinish(target: unknown): boolean {
+  return Boolean(
+    target &&
+      typeof target === "object" &&
+      (target as Record<symbol, unknown>)[ABNORMAL_TOOL_FINISH] === true
+  );
+}
 
 /**
  * Map a Vertex finishReason to a valid OpenAI finish_reason.
  * When the candidate carried tool calls, OpenAI clients expect "tool_calls"
- * even though Vertex reports STOP.
+ * even though Vertex reports STOP. Conversely, MALFORMED_FUNCTION_CALL /
+ * UNEXPECTED_TOOL_CALL without any functionCall part must NOT report
+ * "tool_calls" with `tool_calls: undefined`, which breaks OpenAI agent loops.
  */
 export function mapFinishReason(
   reason: string | undefined,
   hasToolCalls = false
 ): OpenAIFinishReason {
+  if (isAbnormalToolFinishReason(reason)) {
+    return hasToolCalls ? "tool_calls" : "stop";
+  }
+
   const mapped = reason ? FINISH_REASON_MAP[reason] : undefined;
 
   if (hasToolCalls && (mapped === "stop" || mapped === undefined)) {

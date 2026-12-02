@@ -245,6 +245,7 @@ export interface VertexCandidate {
 
 export interface VertexUsageMetadata {
   promptTokenCount?: number;
+  toolUsePromptTokenCount?: number;
   candidatesTokenCount?: number;
   totalTokenCount?: number;
   thoughtsTokenCount?: number;
@@ -353,6 +354,7 @@ export interface ResponseReasoningItem {
   id: string;
   type: "reasoning";
   summary: Array<{ type: "summary_text"; text: string }>;
+  content: Array<{ type: "reasoning_text"; text: string }>;
   status?: ResponseItemStatus;
 }
 

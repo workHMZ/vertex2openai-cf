@@ -1,16 +1,18 @@
 #:schema node_modules/wrangler/config-schema.json
 name = "vertex2openai"
 main = "src/index.ts"
-compatibility_date = "2026-09-03"
-# No Node.js APIs are used — the Worker runs on Web APIs only.
-# compatibility_flags = ["nodejs_compat"]
+compatibility_date = "2026-11-17"
+# `nodejs_compat` is enabled by default for compatibility_date >= 2026-08-04;
+# this Worker uses pure Web APIs only and imports no `node:*` built-ins.
+keep_vars = true
 
 [vars]
 GCP_LOCATION = "global"
 
-# Optional. The project is read from the Service Account key, so this is only
-# needed when you want to override it. Leave it out of a public repo.
-# GCP_PROJECT_ID = "your-project-id"
+# Optional plain-text variables (leave out of a public repo or set in the
+# Cloudflare Dashboard — `keep_vars = true` preserves Dashboard values):
+# GCP_PROJECT_ID = "your-project-id"  # Overrides project_id from the Service Account key.
+# MODELS_CONFIG  = '{"vertex_models":[],"vertex_express_models":[]}'  # Custom /v1/models JSON override.
 
 # Secrets (set via `wrangler secret put`):
 # API_KEY                  - Required. API key that protects this adapter.
@@ -30,6 +32,6 @@ persist = true
 invocation_logs = true
 
 [observability.traces]
-enabled = false
+enabled = true
 persist = true
 head_sampling_rate = 1

@@ -24,15 +24,34 @@ export function parseServiceAccountJsons(
   const results: Record<string, unknown>[] = [];
   let nesting = 0;
   let start = -1;
+  let inString = false;
+  let escaped = false;
 
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"' && nesting > 0) {
+      inString = true;
+      continue;
+    }
+
     if (ch === "{") {
       if (nesting === 0) start = i;
       nesting++;
     } else if (ch === "}") {
+      if (nesting === 0) continue;
       nesting--;
-      if (nesting === 0 && start !== -1) {
+      if (nesting === 0) {
         try {
           const obj = JSON.parse(raw.slice(start, i + 1));
           if (obj.type && obj.project_id && obj.private_key && obj.client_email) {
@@ -50,5 +69,5 @@ export function parseServiceAccountJsons(
 
 /** Get GCP location, defaulting to "global". */
 export function getLocation(env: Env): string {
-  return env.GCP_LOCATION || "global";
+  return env.GCP_LOCATION?.trim() || "global";
 }

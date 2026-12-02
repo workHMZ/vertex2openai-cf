@@ -58,7 +58,14 @@ describe("Gemini 4 Neon, Hydrogen, Carbon and Argon requests", () => {
   });
 
   test("keeps the upstream default and maps both thinking suffixes", () => {
-    for (const baseModel of ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-carbon-cyber-permissive", "gemini-4-argon"]) {
+    for (const baseModel of [
+      "gemini-4-neon",
+      "gemini-4-neon-cyber-permissive",
+      "gemini-4-hydrogen",
+      "gemini-4-carbon",
+      "gemini-4-carbon-cyber-permissive",
+      "gemini-4-argon",
+    ]) {
       const top = /^gemini-4-(neon|hydrogen)/.test(baseModel) ? "XHIGH" : "HIGH";
       for (const [suffix, level] of [["", undefined], ["-nothinking", "LOW"], ["-max", top]] as const) {
         const request = req({ model: `${baseModel}${suffix}` });
@@ -73,7 +80,13 @@ describe("Gemini 4 Neon, Hydrogen, Carbon and Argon requests", () => {
   });
 
   test("only Neon and Hydrogen receive XHIGH for xhigh and max effort", () => {
-    for (const [model, top] of [["gemini-4-neon", "XHIGH"], ["gemini-4-hydrogen", "XHIGH"], ["gemini-4-carbon", "HIGH"], ["gemini-3.8-flash", "HIGH"]] as const) {
+    for (const [model, top] of [
+      ["gemini-4-neon", "XHIGH"],
+      ["gemini-4-neon-cyber-permissive", "XHIGH"],
+      ["gemini-4-hydrogen", "XHIGH"],
+      ["gemini-4-carbon", "HIGH"],
+      ["gemini-3.8-flash", "HIGH"],
+    ] as const) {
       for (const [effort, level] of [["high", "HIGH"], ["xhigh", top], ["max", top]] as const) {
         const request = req({ model, reasoning_effort: effort });
         const info = parseModelName(request.model);
@@ -129,6 +142,37 @@ describe("parseModelName", () => {
     assert.equal(parseModelName("gemini-3.1-flash-image").isImage, true);
     assert.equal(parseModelName("gemini-3-pro-image-preview-4k").isImage, true);
     assert.equal(parseModelName("gemini-3.8-flash").isImage, false);
+  });
+
+  test("normalizes case, Google prefixes, whitespace, and stacked suffixes", () => {
+    const stacked = parseModelName("  [pay]  Google/Gemini-4-Neon-Search-Max  ");
+    assert.equal(stacked.isPay, true);
+    assert.equal(stacked.isSearch, true);
+    assert.equal(stacked.isMaxThinking, true);
+    assert.equal(stacked.baseModel, "gemini-4-neon");
+    assert.equal(
+      buildGenerationConfig(req({ frequency_penalty: 0.5 }), stacked).thinkingConfig?.thinkingLevel,
+      "XHIGH"
+    );
+    assert.equal(
+      buildGenerationConfig(req({ frequency_penalty: 0.5 }), stacked).frequencyPenalty,
+      undefined
+    );
+
+    const publisher = parseModelName("[EXPRESS] publishers/google/models/Gemini-4-Neon-Cyber-Permissive-NoThinking");
+    assert.equal(publisher.isExpress, true);
+    assert.equal(publisher.isNoThinking, true);
+    assert.equal(publisher.baseModel, "gemini-4-neon-cyber-permissive");
+
+    const combo = parseModelName("gemini-4-neon-openai-nothinking");
+    assert.equal(combo.isOpenAIDirect, true);
+    assert.equal(combo.isNoThinking, true);
+    assert.equal(combo.baseModel, "gemini-4-neon");
+
+    const img = parseModelName("publishers/google/models/GEMINI-3.1-FLASH-IMAGE-2K");
+    assert.equal(img.isImage, true);
+    assert.equal(img.is2kImage, true);
+    assert.equal(img.baseModel, "gemini-3.1-flash-image");
   });
 });
 
@@ -382,7 +426,7 @@ describe("convertMessagesToVertex", () => {
     assert.equal(contents[0].parts[0].thoughtSignature, undefined);
   });
 
-  test("converts data: image URLs to inlineData", () => {
+  test("converts data: image URLs to inlineData, including MIME params and folded base64", () => {
     const contents = convertMessagesToVertex([
       {
         role: "user",
@@ -392,6 +436,10 @@ describe("convertMessagesToVertex", () => {
             type: "image_url",
             image_url: { url: "data:image/png;base64,AAAA" },
           },
+          {
+            type: "image_url",
+            image_url: { url: "data:image/png;charset=utf-8;BASE64,AA\r\nBB\n  CC==" },
+          },
         ],
       },
     ]);
@@ -399,6 +447,46 @@ describe("convertMessagesToVertex", () => {
       mimeType: "image/png",
       data: "AAAA",
     });
+    assert.deepEqual(contents[0].parts[2].inlineData, {
+      mimeType: "image/png",
+      data: "AABBCC==",
+    });
+
+    // OpenAI-compatible route also canonicalises folded data URLs without mutating input.
+    const rawMsg: OpenAIMessage = {
+      role: "user",
+      content: [
+        { type: "text", text: "look" },
+        { type: "image_url", image_url: { url: "data:image/gif;charset=binary;base64,R0lG\r\nODlh" } },
+        { type: "image_url", image_url: { url: "https://x.test/pic.gif" } },
+      ],
+    };
+    const snapshot = structuredClone(rawMsg);
+    const oaBody = buildOpenAICompatibleBody(req({ messages: [rawMsg] }), parseModelName("[PAY] gemini-3.8-flash"));
+    const outParts = (oaBody.messages as OpenAIMessage[])[0].content as Array<{ type: string; image_url?: { url: string } }>;
+    assert.equal(outParts[1].image_url?.url, "data:image/gif;base64,R0lGODlh");
+    assert.deepEqual(rawMsg, snapshot);
+  });
+
+  test("rejects malformed data: image URLs instead of silently dropping them", () => {
+    for (const bad of [
+      "data:image/png;base64",
+      "data:image/png,rawbytes",
+      "data:;base64,AAAA",
+      "data:notamime;base64,AAAA",
+      "data:image/png;base64,   ",
+      "data:image/png;base64,not*valid*base64!",
+    ]) {
+      const messages: OpenAIMessage[] = [
+        { role: "user", content: [{ type: "image_url", image_url: { url: bad } }] },
+      ];
+      assert.throws(() => convertMessagesToVertex(messages), /Invalid data URL/, bad);
+      assert.throws(
+        () => buildOpenAICompatibleBody(req({ messages }), parseModelName("[PAY] gemini-3.8-flash")),
+        /Invalid data URL/,
+        bad
+      );
+    }
   });
 
   test("gives http image URLs the MIME type Vertex requires", () => {
@@ -408,6 +496,7 @@ describe("convertMessagesToVertex", () => {
         role: "user",
         content: [
           { type: "image_url", image_url: { url: "https://x.test/a/cat.PNG?w=1" } },
+          { type: "image_url", image_url: { url: "https://x.test/a/anim.gif" } },
           { type: "image_url", image_url: { url: "https://x.test/img/12345" } },
         ],
       },
@@ -416,11 +505,30 @@ describe("convertMessagesToVertex", () => {
       mimeType: "image/png",
       fileUri: "https://x.test/a/cat.PNG?w=1",
     });
-    assert.equal(contents[0].parts[1].fileData?.mimeType, "image/jpeg");
+    assert.equal(contents[0].parts[1].fileData?.mimeType, "image/gif");
+    assert.equal(contents[0].parts[2].fileData?.mimeType, "image/jpeg");
   });
 
-  test("never returns an empty contents array", () => {
-    assert.equal(convertMessagesToVertex([]).length, 1);
+  test("rejects empty message lists rather than fabricating a 'Hello' prompt", () => {
+    for (const empty of [
+      [],
+      [{ role: "user", content: "" }],
+      [{ role: "user", content: [{ type: "text", text: "" }] }],
+    ] as OpenAIMessage[][]) {
+      assert.throws(() => convertMessagesToVertex(empty), /at least one non-empty message/);
+      assert.throws(
+        () => buildOpenAICompatibleBody(req({ messages: empty }), parseModelName("[PAY] gemini-3.8-flash")),
+        /at least one non-empty message/
+      );
+    }
+    assert.throws(
+      () =>
+        buildOpenAICompatibleBody(
+          req({ messages: [{ role: "system", content: "only system" }] }),
+          parseModelName("[PAY] gemini-3.8-flash")
+        ),
+      /at least one non-empty message/
+    );
   });
 });
 
@@ -664,7 +772,7 @@ describe("penalties and structured output on the native path", () => {
   test("forwards penalties to models that accept them", () => {
     const cfg = buildGenerationConfig(
       req({ frequency_penalty: 0.5, presence_penalty: -0.2 }),
-      parseModelName("gemini-3.5-flash")
+      parseModelName("gemini-3.1-pro-preview")
     );
     assert.equal(cfg.frequencyPenalty, 0.5);
     assert.equal(cfg.presencePenalty, -0.2);
@@ -751,6 +859,43 @@ describe("signToolCallsForOpenAIEndpoint", () => {
     assert.deepEqual(signToolCallsForOpenAIEndpoint(messages), messages);
   });
 
+  test("strips camelCase and function-nested signature fields before forwarding", () => {
+    const out = signToolCallsForOpenAIEndpoint([
+      assistant([
+        {
+          id: "a",
+          type: "function",
+          thoughtSignature: "CAMEL_SIG",
+          function: {
+            name: "f",
+            arguments: "{}",
+            thought_signature: "FN_SNAKE",
+            thoughtSignature: "FN_CAMEL",
+          },
+        },
+        {
+          id: "b",
+          type: "function",
+          thoughtSignature: "",
+          function: {
+            name: "g",
+            arguments: "{}",
+            thoughtSignature: "",
+          },
+        },
+      ]),
+    ]);
+    const first = out[0].tool_calls![0] as unknown as Record<string, unknown>;
+    const second = out[0].tool_calls![1] as unknown as Record<string, unknown>;
+    assert.equal(sigOf(out[0], 0), "CAMEL_SIG");
+    assert.ok(!("thought_signature" in first));
+    assert.ok(!("thoughtSignature" in first));
+    assert.ok(!("thought_signature" in (first.function as Record<string, unknown>)));
+    assert.ok(!("thoughtSignature" in (first.function as Record<string, unknown>)));
+    assert.ok(!("thoughtSignature" in second));
+    assert.ok(!("thoughtSignature" in (second.function as Record<string, unknown>)));
+  });
+
   test("the OpenAI-compatible body carries the signature through", () => {
     const body = buildOpenAICompatibleBody(
       req({
@@ -797,18 +942,67 @@ describe("multi-turn conversations on the native path", () => {
     assert.deepEqual(contents, [{ role: "user", parts: [{ text: "real" }] }]);
   });
 
-  test("keeps the text an assistant sent alongside its tool calls", () => {
+  test("keeps the text an assistant sent alongside its tool calls ahead of functionCall", () => {
+    const contents = convertMessagesToVertex(
+      [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "Let me check." }],
+          tool_calls: [
+            { id: "a", type: "function", function: { name: "f", arguments: "not json" } },
+          ],
+        },
+      ],
+      { signPlaceholder: true }
+    );
+    assert.deepEqual(contents[0].parts[0], { text: "Let me check." });
+    assert.deepEqual(contents[0].parts[1].functionCall?.args, {});
+    assert.equal(contents[0].parts[1].thoughtSignature, SIGNATURE_PLACEHOLDER);
+  });
+
+  test("wraps non-object JSON tool call arguments into Struct-valid objects", () => {
     const contents = convertMessagesToVertex([
       {
         role: "assistant",
-        content: "Let me check.",
+        content: null,
         tool_calls: [
-          { id: "a", type: "function", function: { name: "f", arguments: "not json" } },
+          { id: "c1", type: "function", function: { name: "f", arguments: "null" } },
+          { id: "c2", type: "function", function: { name: "g", arguments: "[1,2]" } },
+          { id: "c3", type: "function", function: { name: "h", arguments: "42" } },
         ],
       },
     ]);
     assert.deepEqual(contents[0].parts[0].functionCall?.args, {});
-    assert.deepEqual(contents[0].parts[1], { text: "Let me check." });
+    assert.deepEqual(contents[0].parts[1].functionCall?.args, { value: [1, 2] });
+    assert.deepEqual(contents[0].parts[2].functionCall?.args, { value: 42 });
+  });
+
+  test("reorders parallel tool responses to match assistant tool_calls and merges adjacent same-role turns", () => {
+    const contents = convertMessagesToVertex([
+      { role: "user", content: "first" },
+      { role: "user", content: "second" },
+      { role: "assistant", content: "preamble " },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "call_a", type: "function", function: { name: "fa", arguments: "{}" } },
+          { id: "call_b", type: "function", function: { name: "fb", arguments: "{}" } },
+        ],
+      },
+      { role: "tool", tool_call_id: "call_b", content: '{"b":2}' },
+      { role: "tool", tool_call_id: "extra_1", name: "fx", content: '{"x":9}' },
+      { role: "tool", tool_call_id: "call_a", content: '{"a":1}' },
+      { role: "user", content: "follow-up" },
+    ]);
+    assert.deepEqual(contents.map((c) => c.role), ["user", "model", "user"]);
+    assert.deepEqual(contents[0].parts, [{ text: "first" }, { text: "second" }]);
+    assert.equal(contents[1].parts[0].text, "preamble ");
+    assert.equal(contents[1].parts[1].functionCall?.name, "fa");
+    assert.deepEqual(
+      contents[2].parts.map((p) => p.functionResponse?.id ?? p.text),
+      ["call_a", "call_b", "extra_1", "follow-up"]
+    );
   });
 });
 
@@ -885,7 +1079,7 @@ describe("buildOpenAICompatibleBody passthrough", () => {
         response_format: { type: "json_object" },
         tool_choice: "none",
       }),
-      parseModelName("gemini-3.8-flash")
+      parseModelName("gemini-3.1-pro-preview")
     );
     assert.equal(body.max_completion_tokens, 50);
     assert.equal(body.parallel_tool_calls, false);

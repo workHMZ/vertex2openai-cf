@@ -25,6 +25,10 @@ import type {
   ResponseIncompleteReason,
 } from "../types";
 import { readToolCallSignature } from "./thought-signature";
+import {
+  hasAbnormalToolFinish,
+  isAbnormalToolFinishReason,
+} from "./finish-reason";
 
 // ----- Request: Responses -> Chat Completions -----
 
@@ -55,6 +59,25 @@ function partsToChatContent(
   return out;
 }
 
+/** Extract concatenated text when `function_call_output.output` is a content-part array. */
+function serializeFunctionCallOutput(output: unknown): string {
+  if (typeof output === "string") return output;
+  if (
+    Array.isArray(output) &&
+    output.length > 0 &&
+    output.every(
+      (part) =>
+        part !== null &&
+        typeof part === "object" &&
+        !Array.isArray(part) &&
+        typeof (part as Record<string, unknown>).text === "string"
+    )
+  ) {
+    return output.map((part) => (part as { text: string }).text).join("");
+  }
+  return JSON.stringify(output ?? "");
+}
+
 /**
  * Convert a Responses request into the Chat Completions shape used
  * internally. Items are a flat list, so function calls and their outputs
@@ -64,12 +87,16 @@ export function responsesRequestToChat(
   request: ResponsesRequest
 ): OpenAIRequest {
   const messages: OpenAIMessage[] = [];
+  const input = request.input;
 
-  if (request.instructions) {
+  if (input == null && request.instructions && request.instructions.trim().length > 0) {
+    // Responses allows omitting `input` when `instructions` is present; send it
+    // as the user turn so both native and OpenAI-compatible routes have content.
+    messages.push({ role: "user", content: request.instructions });
+  } else if (request.instructions) {
     messages.push({ role: "system", content: request.instructions });
   }
 
-  const input = request.input;
   if (typeof input === "string") {
     messages.push({ role: "user", content: input });
   } else if (Array.isArray(input)) {
@@ -90,8 +117,12 @@ export function responsesRequestToChat(
         if (typeof sig === "string" && sig) toolCall.thought_signature = sig;
 
         const last = messages[messages.length - 1];
-        if (last?.role === "assistant" && last.tool_calls) {
-          last.tool_calls.push(toolCall);
+        if (last?.role === "assistant") {
+          if (last.tool_calls) {
+            last.tool_calls.push(toolCall);
+          } else {
+            last.tool_calls = [toolCall];
+          }
         } else {
           messages.push({ role: "assistant", content: null, tool_calls: [toolCall] });
         }
@@ -99,12 +130,10 @@ export function responsesRequestToChat(
       }
 
       if (item.type === "function_call_output") {
-        const output = item.output;
         messages.push({
           role: "tool",
           tool_call_id: String(item.call_id ?? ""),
-          content:
-            typeof output === "string" ? output : JSON.stringify(output ?? ""),
+          content: serializeFunctionCallOutput(item.output),
         });
         continue;
       }
@@ -261,6 +290,7 @@ export function buildOutputItems(
       id: `rs_${responseId}_0`,
       type: "reasoning",
       summary: [{ type: "summary_text", text: opts.reasoning }],
+      content: [{ type: "reasoning_text", text: opts.reasoning }],
       status,
     });
   }
@@ -300,8 +330,14 @@ export function chatToResponse(
 ): ResponseObject {
   const responseId = makeResponseId();
   const choice = completion.choices[0];
+  const hasTools = Boolean(choice?.message.tool_calls?.length);
   const reason = incompleteReason(choice?.finish_reason);
-  const status = reason ? "incomplete" : "completed";
+  const abnormalTool =
+    !hasTools &&
+    (hasAbnormalToolFinish(choice) ||
+      isAbnormalToolFinishReason(choice?.finish_reason) ||
+      choice?.finish_reason === "tool_calls");
+  const status = reason || abnormalTool ? "incomplete" : "completed";
 
   const output = buildOutputItems(responseId, {
     reasoning: choice?.message.reasoning_content,
