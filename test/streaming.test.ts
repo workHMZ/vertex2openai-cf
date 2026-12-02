@@ -56,6 +56,27 @@ describe("createVertexStreamTransformer", () => {
     assert.equal(chunks.at(-1).usage.total_tokens, 7);
     assert.ok(!chunks.some(chunk => chunk.error));
   });
+
+  test("caches early usageMetadata and respects includeUsage: false", async () => {
+    const earlyFrames = [
+      'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":4,"toolUsePromptTokenCount":6,"candidatesTokenCount":2,"totalTokenCount":12}}\n\n',
+      'data: {"candidates":[{"content":{"parts":[]},"finishReason":"STOP"}]}\n\n',
+    ];
+    const withUsage = parseChunks(await pump(createVertexStreamTransformer("m"), earlyFrames));
+    assert.deepEqual(withUsage.at(-1).usage, {
+      prompt_tokens: 10,
+      completion_tokens: 2,
+      total_tokens: 12,
+    });
+
+    const withoutUsage = parseChunks(
+      await pump(createVertexStreamTransformer("m", { includeUsage: false }), [
+        ...earlyFrames,
+        'data: {"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2,"totalTokenCount":6}}\n\n',
+      ])
+    );
+    assert.ok(!withoutUsage.some((c) => "usage" in c));
+  });
   test("numbers tool calls upward across chunks", async () => {
     const payloads = await pump(createVertexStreamTransformer("m"), [
       'data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"a","args":{}}}]}}]}\n\n',
@@ -198,6 +219,27 @@ describe("createStreamTransformer", () => {
     assert.deepEqual(deltas[0], { reasoning_content: "why" });
     assert.deepEqual(deltas[1], { content: "answer" });
   });
+
+  test("promotes nested thought_signature on streamed tool_calls and fixes finish_reason stop -> tool_calls", async () => {
+    const payloads = await pump(createStreamTransformer("m"), [
+      'data: {"id":"x","created":1,"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":"{}"},"extra_content":{"google":{"thought_signature":"STREAM_SIG"}}}]}}]}\n\n',
+      'data: {"id":"x","created":1,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+      "data: [DONE]\n\n",
+    ]);
+    const chunks = parseChunks(payloads);
+    const tc = chunks[0].choices[0].delta.tool_calls[0];
+    assert.equal(tc.thought_signature, "STREAM_SIG");
+    assert.equal(tc.extra_content.google.thought_signature, "STREAM_SIG");
+    assert.equal(chunks[1].choices[0].finish_reason, "tool_calls");
+
+    const malformed = parseChunks(
+      await pump(createStreamTransformer("m"), [
+        'data: {"id":"x","created":1,"choices":[{"index":0,"delta":{},"finish_reason":"MALFORMED_FUNCTION_CALL"}]}\n\n',
+        "data: [DONE]\n\n",
+      ])
+    );
+    assert.equal(malformed[0].choices[0].finish_reason, "stop");
+  });
 });
 
 describe("StreamingReasoningProcessor", () => {
@@ -215,7 +257,7 @@ describe("StreamingReasoningProcessor", () => {
     assert.equal(content + c, "public");
   });
 
-  test("drops the blank lines Vertex puts after a thought", () => {
+  test("drops the blank lines Vertex puts after a thought while preserving code indentation", () => {
     // Live shape: "</vertex_think_tag>\n\n" then the answer, split across chunks.
     const p = new StreamingReasoningProcessor();
     const out = [
@@ -224,6 +266,13 @@ describe("StreamingReasoningProcessor", () => {
       p.processChunk("\nNo, 1001 = 7 × 11 × 13.\n\n  indented"),
     ];
     assert.equal(out.map(([c]) => c).join(""), "No, 1001 = 7 × 11 × 13.\n\n  indented");
+
+    const codeProc = new StreamingReasoningProcessor();
+    const [sameChunkText, sameChunkReason] = codeProc.processChunk(
+      "    before\n<vertex_think_tag>plan</vertex_think_tag>\r\n\r\n    def foo():\n        return 1"
+    );
+    assert.equal(sameChunkReason, "plan");
+    assert.equal(sameChunkText, "    before\n    def foo():\n        return 1");
   });
 
   test("keeps leading indentation when there was no thought", () => {

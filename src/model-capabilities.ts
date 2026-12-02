@@ -17,7 +17,7 @@ export interface ModelCapabilities {
   version: ModelVersion | null;
   /** This adapter targets Gemini 3 and newer only. */
   isSupported: boolean;
-  /** Generates images, and therefore rejects thinkingConfig. */
+  /** Generates images; thinkingConfig is omitted so upstream keeps its default minimal thinking without emitting thought draft images. */
   isImage: boolean;
   isLite: boolean;
   isPro: boolean;
@@ -38,13 +38,16 @@ export interface ModelCapabilities {
 export const MINIMUM_SUPPORTED_MAJOR = 3;
 
 /**
- * Models documented as rejecting `thinkingLevel: "MINIMAL"`.
- * Gemini 3.1 Pro Preview and 3.8 Flash accept LOW as their minimum level.
- * Requests for MINIMAL fall back to LOW instead of failing upstream.
+ * Gemini 3 models that reject `thinkingLevel: "MINIMAL"` with HTTP 400
+ * (verified against the live Vertex API, 2026-12-02; `gemini-3.8-flash-cyber`
+ * per Google's allowlist model guide). These models accept LOW as their
+ * minimum level, so requests for MINIMAL fall back to LOW.
  */
 const NO_MINIMAL_THINKING_LEVEL = new Set([
   "gemini-3.1-pro-preview",
+  "gemini-3.7-flash",
   "gemini-3.8-flash",
+  "gemini-3.8-flash-cyber",
 ]);
 
 /**
@@ -74,18 +77,35 @@ const XHIGH_THINKING_LEVEL = new Set([
 ]);
 
 /**
- * Models that reject `frequencyPenalty` / `presencePenalty` with
- * "Penalty is not enabled for this model" (verified against the live API,
- * 2026-09-07). The parameters are dropped rather than failing the request.
+ * Gemini 3 models that reject non-zero `frequencyPenalty` / `presencePenalty`
+ * with HTTP 400 "Penalty is not enabled for this model" (verified against the
+ * live Vertex API, 2026-12-02; `gemini-3.6-flash` and `gemini-3.8-flash-cyber`
+ * per Google Cloud parameter documentation). Penalty fields are dropped rather
+ * than failing the request.
+ *
+ * Active Gemini 3 text models accept `candidateCount: 2` and `temperature` with
+ * HTTP 200 on both Vertex endpoints (verified 2026-12-02), so candidateCount
+ * and sampling restrictions apply only to `GEMINI_4_RESTRICTED_MODELS`.
  */
-const NO_PENALTIES = new Set(["gemini-3.8-flash"]);
+const NO_PENALTIES = new Set([
+  "gemini-3.5-flash-lite",
+  "gemini-3.6-flash",
+  "gemini-3.7-flash",
+  "gemini-3.8-flash",
+  "gemini-3.8-flash-cyber",
+]);
 
 const VERSION_RE = /^gemini-(\d+)(?:\.(\d+))?(?:-|$)/;
+const SNAPSHOT_SUFFIX_RE = /-00\d+$/;
 const segment = (id: string, word: string) =>
   new RegExp(`(^|-)${word}(-|$)`).test(id);
 
+function normalizeModelId(baseModel: string): string {
+  return baseModel.trim().toLowerCase();
+}
+
 export function parseModelVersion(baseModel: string): ModelVersion | null {
-  const m = VERSION_RE.exec(baseModel);
+  const m = VERSION_RE.exec(normalizeModelId(baseModel));
   if (!m) return null;
   return { major: Number(m[1]), minor: m[2] ? Number(m[2]) : 0 };
 }
@@ -103,23 +123,26 @@ export function atLeast(
 }
 
 export function getModelCapabilities(baseModel: string): ModelCapabilities {
-  const version = parseModelVersion(baseModel);
+  const normalized = normalizeModelId(baseModel);
+  const lookupId = normalized.replace(SNAPSHOT_SUFFIX_RE, "");
+  const version = parseModelVersion(normalized);
   const isSupported = atLeast(version, MINIMUM_SUPPORTED_MAJOR);
-  const isImage = segment(baseModel, "image");
-  const isGemini4Restricted = GEMINI_4_RESTRICTED_MODELS.has(baseModel);
+  const isImage = segment(lookupId, "image");
+  const isGemini4Restricted = GEMINI_4_RESTRICTED_MODELS.has(lookupId);
 
   return {
     version,
     isSupported,
     isImage,
-    isLite: segment(baseModel, "lite"),
-    isPro: segment(baseModel, "pro"),
-    // Every Gemini 3 model thinks; image models reject thinkingConfig.
+    isLite: segment(lookupId, "lite"),
+    isPro: segment(lookupId, "pro"),
+    // Text Gemini 3+ models use thinkingConfig; image models omit it to keep
+    // upstream's default minimal thinking and avoid thought draft images.
     supportsThinking: isSupported && !isImage,
     supportsMinimalThinkingLevel:
-      !isGemini4Restricted && !NO_MINIMAL_THINKING_LEVEL.has(baseModel),
-    supportsXHighThinkingLevel: XHIGH_THINKING_LEVEL.has(baseModel),
-    supportsPenalties: !isGemini4Restricted && !NO_PENALTIES.has(baseModel),
+      !isGemini4Restricted && !NO_MINIMAL_THINKING_LEVEL.has(lookupId),
+    supportsXHighThinkingLevel: XHIGH_THINKING_LEVEL.has(lookupId),
+    supportsPenalties: !isGemini4Restricted && !NO_PENALTIES.has(lookupId),
     supportsSampling: !isGemini4Restricted,
     supportsCandidateCount: !isGemini4Restricted,
   };
@@ -150,7 +173,7 @@ export function resolveThinkingLevel(
   effort: string | undefined,
   caps: ModelCapabilities
 ): ThinkingLevel | undefined {
-  if (!effort) return undefined;
+  if (typeof effort !== "string" || !effort) return undefined;
   const level = EFFORT_TO_LEVEL[effort.toLowerCase()];
   if (!level) return undefined;
   return clampThinkingLevel(level, caps);
@@ -173,7 +196,7 @@ export function clampThinkingLevel(
 export function unsupportedModelMessage(baseModel: string): string {
   const version = parseModelVersion(baseModel);
   if (version && version.major < MINIMUM_SUPPORTED_MAJOR) {
-    return `Model '${baseModel}' is from the Gemini ${version.major}.x family, which reached end of life and is no longer supported. Use a Gemini ${MINIMUM_SUPPORTED_MAJOR}.x model — see GET /v1/models.`;
+    return `Model '${baseModel}' is from the Gemini ${version.major}.x family, which reached end of life and is no longer supported. Use Gemini 3 and 4 models — see GET /v1/models.`;
   }
-  return `Unrecognised model '${baseModel}'. This adapter serves Gemini ${MINIMUM_SUPPORTED_MAJOR}.x models — see GET /v1/models.`;
+  return `Unrecognised model '${baseModel}'. This adapter serves Gemini 3 and 4 models — see GET /v1/models.`;
 }

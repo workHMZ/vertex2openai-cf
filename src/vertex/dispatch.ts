@@ -41,13 +41,21 @@ const RETRYABLE_STATUSES = new Set([401, 403, 408, 429, 500, 502, 503, 504]);
  * instead of waiting out its own, usually longer, timeout.
  *
  * Non-streamed requests only get headers once the whole answer exists, so
- * they are never cut off.
+ * they are never cut off by an internal timer.
  */
 export const STREAM_START_TIMEOUT_MS = 300_000;
+
+const MAX_ERROR_BODY_BYTES = 4096;
+const MAX_ERROR_CHARS = 500;
+const PROJECT_PATH_RE = /projects\/[A-Za-z0-9._:-]+/g;
+const SA_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.iam\.gserviceaccount\.com/gi;
 
 export type DispatchResult =
   | { ok: true; upstream: Response; nativeVertex: boolean }
   | { ok: false; error: Response };
+
+const clientCancelledError = (): Response =>
+  jsonError(499, "Client closed request.", "invalid_request_error");
 
 /**
  * Send an OpenAI-shaped request to Vertex AI, walking the configured
@@ -58,7 +66,8 @@ export async function dispatchToVertex(
   env: Env,
   body: OpenAIRequest,
   modelInfo: ParsedModelInfo,
-  stream: boolean
+  stream: boolean,
+  clientSignal?: AbortSignal
 ): Promise<DispatchResult> {
   const caps = getModelCapabilities(modelInfo.baseModel);
   if (!caps.isSupported) {
@@ -89,33 +98,105 @@ export async function dispatchToVertex(
   const sources = getCredentialSources(env, preference);
   if (sources.length === 0) {
     const msg = missingCredentialMessage(preference);
-    console.error(`Credential error: ${msg}`);
+    console.error(
+      JSON.stringify({
+        level: "error",
+        event: "credential_missing",
+        preference: preference ?? "any",
+        message: msg,
+      })
+    );
     return { ok: false, error: jsonError(500, msg, "server_error") };
   }
 
   let lastFailure: Response | null = null;
+  let cachedNativePayload: unknown;
+  let cachedOpenAIPayload: unknown;
 
   for (const [attempt, source] of sources.entries()) {
+    if (clientSignal?.aborted) {
+      return { ok: false, error: clientCancelledError() };
+    }
+
+    // The OpenAI-compatible endpoint cannot express `response_modalities`, so
+    // image models take the native route whichever credential is in play.
+    // Build and validate the request payload before resolving Service Account
+    // OAuth tokens so malformed inputs fail fast with HTTP 400.
+    const nativeVertex = source.authType === "express" || caps.isImage;
+    let payload: unknown;
+    try {
+      if (nativeVertex) {
+        cachedNativePayload ??= buildVertexGenerateContentBody(body, modelInfo);
+        payload = cachedNativePayload;
+      } else {
+        cachedOpenAIPayload ??= {
+          ...buildOpenAICompatibleBody(body, modelInfo),
+          stream,
+        };
+        payload = cachedOpenAIPayload;
+      }
+    } catch (e) {
+      return {
+        ok: false,
+        error: jsonError(
+          400,
+          sanitizeErrorText(errorMessage(e)),
+          "invalid_request_error"
+        ),
+      };
+    }
+
     let creds: VertexClientOptions;
     try {
       creds = await source.resolve();
     } catch (e) {
+      if (clientSignal?.aborted) {
+        return { ok: false, error: clientCancelledError() };
+      }
+      console.error(
+        JSON.stringify({
+          level: "error",
+          event: "credential_auth_failed",
+          authType: source.authType,
+          credential: source.label,
+          error: errorMessage(e),
+        })
+      );
       lastFailure = jsonError(
         500,
-        `Failed to authenticate with ${source.label}: ${errorMessage(e)}`,
+        "Upstream service-account authentication failed.",
         "server_error"
       );
       continue;
     }
 
-    const result = await callVertex(creds, body, modelInfo, source.label, stream);
+    const result = await callVertex(
+      creds,
+      nativeVertex,
+      payload,
+      modelInfo,
+      source.label,
+      stream,
+      clientSignal
+    );
     if (result.ok) return result;
+
+    if (result.status === 401 && source.evict) {
+      await source.evict();
+    }
 
     lastFailure = result.error;
     if (!result.retryable || attempt === sources.length - 1) break;
 
     console.warn(
-      `${source.label} failed with ${result.status ?? "a network error or stall"}; trying next credential.`
+      JSON.stringify({
+        level: "warn",
+        event: "credential_retry",
+        credential: source.label,
+        status: result.status ?? null,
+        attempt: attempt + 1,
+        totalCredentials: sources.length,
+      })
     );
   }
 
@@ -146,57 +227,59 @@ type Attempt =
 
 async function callVertex(
   creds: VertexClientOptions,
-  body: OpenAIRequest,
+  nativeVertex: boolean,
+  payload: unknown,
   modelInfo: ParsedModelInfo,
   label: string,
-  stream: boolean
+  stream: boolean,
+  clientSignal?: AbortSignal
 ): Promise<Attempt> {
-  // The OpenAI-compatible endpoint cannot express `response_modalities`, so
-  // image models take the native route whichever credential is in play.
-  const nativeVertex =
-    creds.authType === "express" ||
-    getModelCapabilities(modelInfo.baseModel).isImage;
-
-  let url: string;
-  let payload: unknown;
-  try {
-    if (nativeVertex) {
-      url =
-        creds.authType === "express"
-          ? buildExpressGenerateContentUrl(creds, modelInfo.baseModel, stream)
-          : buildProjectGenerateContentUrl(creds, modelInfo.baseModel, stream);
-      payload = buildVertexGenerateContentBody(body, modelInfo);
-    } else {
-      url = buildOpenAIEndpointUrl(creds, "/chat/completions");
-      payload = { ...buildOpenAICompatibleBody(body, modelInfo), stream };
-    }
-  } catch (e) {
-    return {
-      ok: false,
-      retryable: false,
-      error: jsonError(400, errorMessage(e), "invalid_request_error"),
-    };
+  if (clientSignal?.aborted) {
+    return { ok: false, retryable: false, error: clientCancelledError() };
   }
 
+  const url = nativeVertex
+    ? creds.authType === "express"
+      ? buildExpressGenerateContentUrl(creds, modelInfo.baseModel, stream)
+      : buildProjectGenerateContentUrl(creds, modelInfo.baseModel, stream)
+    : buildOpenAIEndpointUrl(creds, "/chat/completions");
+
   let resp: Response;
-  const abort = new AbortController();
+  let abort: AbortController | undefined;
   let stalled = false;
-  const timer = stream
-    ? setTimeout(() => {
-        stalled = true;
-        abort.abort();
-      }, STREAM_START_TIMEOUT_MS)
-    : undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (stream) {
+    abort = new AbortController();
+    timer = setTimeout(() => {
+      stalled = true;
+      abort!.abort();
+    }, STREAM_START_TIMEOUT_MS);
+  }
+  const signals: AbortSignal[] = [];
+  if (clientSignal) signals.push(clientSignal);
+  if (abort) signals.push(abort.signal);
+  const signal = signals.length > 0 ? AbortSignal.any(signals) : undefined;
+
   try {
     resp = await fetch(url, {
       method: "POST",
       headers: buildHeaders(creds),
       body: JSON.stringify(payload),
-      signal: abort.signal,
+      signal,
     });
   } catch (e) {
+    if (clientSignal?.aborted) {
+      return { ok: false, retryable: false, error: clientCancelledError() };
+    }
     if (stalled) {
-      console.warn(`Vertex stream via ${label} did not start within ${STREAM_START_TIMEOUT_MS} ms.`);
+      console.warn(
+        JSON.stringify({
+          level: "warn",
+          event: "vertex_stream_start_timeout",
+          credential: label,
+          timeoutMs: STREAM_START_TIMEOUT_MS,
+        })
+      );
       return {
         ok: false,
         retryable: true,
@@ -208,12 +291,21 @@ async function callVertex(
       };
     }
     // Network-level failure: another credential may reach a healthier region.
+    const safeErr = sanitizeErrorText(errorMessage(e));
+    console.error(
+      JSON.stringify({
+        level: "error",
+        event: "vertex_network_error",
+        credential: label,
+        error: safeErr,
+      })
+    );
     return {
       ok: false,
       retryable: true,
       error: jsonError(
         502,
-        `Error calling Vertex AI: ${errorMessage(e)}`,
+        `Error calling Vertex AI: ${safeErr}`,
         "server_error"
       ),
     };
@@ -223,9 +315,15 @@ async function callVertex(
   }
 
   if (!resp.ok) {
-    const errText = await resp.text();
+    const snippet = await readErrorSnippet(resp);
     console.error(
-      `Vertex error ${resp.status} via ${label}: ${errText.slice(0, 500)}`
+      JSON.stringify({
+        level: "error",
+        event: "vertex_upstream_error",
+        status: resp.status,
+        credential: label,
+        error: snippet,
+      })
     );
     return {
       ok: false,
@@ -233,7 +331,7 @@ async function callVertex(
       retryable: RETRYABLE_STATUSES.has(resp.status),
       error: jsonError(
         clientStatus(resp.status),
-        `Vertex AI error: ${errText.slice(0, 500)}`,
+        `Vertex AI error: ${snippet}`,
         resp.status >= 500 ? "server_error" : "invalid_request_error"
       ),
     };
@@ -248,6 +346,47 @@ async function callVertex(
   }
 
   return { ok: true, upstream: resp, nativeVertex };
+}
+
+/**
+ * Read at most `MAX_ERROR_BODY_BYTES` from an upstream error response before
+ * truncating to `MAX_ERROR_CHARS` and redacting GCP project / SA identifiers.
+ */
+async function readErrorSnippet(resp: Response): Promise<string> {
+  if (!resp.body) return "";
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let bytesRead = 0;
+  let text = "";
+
+  try {
+    while (bytesRead < MAX_ERROR_BODY_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const remaining = MAX_ERROR_BODY_BYTES - bytesRead;
+      if (value.byteLength >= remaining) {
+        text += decoder.decode(value.subarray(0, remaining), { stream: false });
+        bytesRead += remaining;
+        await reader.cancel();
+        break;
+      }
+      bytesRead += value.byteLength;
+      text += decoder.decode(value, { stream: true });
+    }
+    if (bytesRead < MAX_ERROR_BODY_BYTES) {
+      text += decoder.decode();
+    }
+  } catch {
+    // Ignore mid-stream read errors on an already-failed response.
+  }
+
+  return sanitizeErrorText(text.slice(0, MAX_ERROR_CHARS));
+}
+
+export function sanitizeErrorText(text: string): string {
+  return text
+    .replace(PROJECT_PATH_RE, "projects/<redacted>")
+    .replace(SA_EMAIL_RE, "<redacted-service-account>");
 }
 
 /**
@@ -269,8 +408,8 @@ export function errorMessage(e: unknown): string {
 
 /** Headers every SSE response from this adapter carries. */
 export const SSE_HEADERS: Record<string, string> = {
-  "Content-Type": "text/event-stream",
-  "Cache-Control": "no-cache",
+  "Content-Type": "text/event-stream; charset=utf-8",
+  "Cache-Control": "no-cache, no-transform",
   "X-Accel-Buffering": "no",
   "Access-Control-Allow-Origin": "*",
 };

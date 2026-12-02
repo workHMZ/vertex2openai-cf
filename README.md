@@ -1,22 +1,34 @@
 # Vertex2OpenAI on Cloudflare Workers
 
-**v2.1.6** — Use Gemini 3 and 4 through OpenAI-compatible APIs. Runs on Cloudflare Workers with zero runtime dependencies.
+**v2.1.7** — OpenAI Chat Completions and Responses adapter for Vertex AI Gemini 3 and 4 on Cloudflare Workers. Zero runtime dependencies.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/workHMZ/vertex2openai-cf)
 
 https://github.com/user-attachments/assets/a593be8b-0c9c-46d9-9b3c-a5d5cfbb45a0
 
-## Features
+## Models
 
-| Feature | Support |
+15 default models in [`src/models.json`](src/models.json) (81 service-account variants, 57 Express variants):
+
+| Group | Model IDs |
 | --- | --- |
-| APIs | Chat Completions and Responses, with streaming, tools and JSON Schema |
-| Models | Gemini 3 and **Gemini 4** (**Neon**, **Hydrogen**, **Carbon** and **Argon**); reasoning, Google Search, image and document input, image generation |
-| Credentials | Service accounts and Vertex Express keys, with token refresh, rotation and failover |
+| Gemini 4 text | `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-argon` (plus allowlisted `gemini-4-{neon,carbon,argon}-cyber-permissive`) |
+| Gemini 3 text | `gemini-3.8-flash` (plus allowlisted `gemini-3.8-flash-cyber`), `gemini-3.7-flash`, `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-3.1-pro-preview`, `gemini-3-flash-preview` |
+| Gemini 3 image | `gemini-3-pro-image`, `gemini-3.1-flash-image`, `gemini-3.1-flash-lite-image` |
+
+| Prefix / suffix | Effect |
+| --- | --- |
+| `[PAY] ` / `[EXPRESS] ` | Force service-account or Express credentials |
+| `-openai`, `-openaisearch` | Use Vertex's OpenAI-compatible endpoint (with optional Google Search) |
+| `-search` | Enable Google Search grounding |
+| `-nothinking`, `-max` | Force lowest or highest supported thinking level |
+| `-2k`, `-4k` | Set image generation resolution |
+
+Optional `google/` or `publishers/google/models/` prefixes, `-001` snapshot suffixes, mixed case, and combined suffixes (`-search-max`, `-openai-nothinking`) are accepted.
 
 ## Deploy
 
-Requires a patched Node.js release (22.23.4+, 24.22.1+, or 26.12.1+) and npm. Node.js 24.22.1 is pinned in .nvmrc. For service accounts, enable Vertex AI and billing on your GCP project.
+Requires Node.js `22.23.4+`, `24.22.1+`, or `26.12.1+` (`.nvmrc` pins `24.22.1`). Enable Vertex AI and billing on your GCP project when using service accounts.
 
 ```bash
 git clone https://github.com/workHMZ/vertex2openai-cf.git
@@ -28,21 +40,17 @@ npx wrangler secret put GOOGLE_CREDENTIALS_JSON
 npx wrangler deploy --keep-vars
 ```
 
-Use a strong random value for `API_KEY`. Paste the service-account JSON on one line when setting `GOOGLE_CREDENTIALS_JSON`.
-
-For Vertex Express, set `VERTEX_EXPRESS_API_KEY` instead. `npm run deploy` provides interactive setup for the adapter key and Express key.
+Or run `npm run deploy` for interactive setup (`VERTEX_EXPRESS_API_KEY` for Express mode).
 
 | Setting | Purpose |
 | --- | --- |
-| `API_KEY` | Adapter key used by your clients |
-| `GOOGLE_CREDENTIALS_JSON` / `VERTEX_EXPRESS_API_KEY` | Vertex credentials; supports multiple service accounts or comma-separated Express keys |
-| `GCP_PROJECT_ID`, `GCP_LOCATION`, `MODELS_CONFIG` | Optional project, region (`global`) and [model-list](src/models.json) overrides |
-
-Set secrets with `wrangler secret put`. Set plain variables in `wrangler.toml`.
+| `API_KEY` | Client bearer key for this Worker |
+| `GOOGLE_CREDENTIALS_JSON` / `VERTEX_EXPRESS_API_KEY` | One or more service-account JSON objects or comma-separated Express keys |
+| `GCP_PROJECT_ID`, `GCP_LOCATION`, `MODELS_CONFIG` | Optional project, region (`global`) and [model-list](src/models.json) overrides (`keep_vars = true` preserves Dashboard variables) |
 
 ## Connect
 
-Set your client's **Base URL** to `https://vertex2openai.<subdomain>.workers.dev/v1`, use your **`API_KEY`**, and select a model from **`GET /v1/models`**.
+Base URL: `https://<your-worker>.<subdomain>.workers.dev/v1` · Model list: `GET /v1/models`
 
 ```bash
 curl https://your-worker.workers.dev/v1/chat/completions \
@@ -55,45 +63,36 @@ curl https://your-worker.workers.dev/v1/chat/completions \
   }'
 ```
 
-For Responses, send `{"model":"gemini-4-neon","input":"Hi","reasoning":{"effort":"medium"}}` to `/v1/responses`.
-
-| Model option | Use |
-| --- | --- |
-| `[PAY] ` / `[EXPRESS] ` prefix | Select service-account or Express credentials |
-| `-search`, `-nothinking`, `-max` | Google Search, lowest thinking or highest thinking on text models |
-| `-2k` / `-4k` | Image generation resolution |
-
-Keep `thought_signature` in tool-call history. Send the full conversation in Responses `input`.
+Responses API (`POST /v1/responses`): `{"model":"gemini-4-neon","input":"Hi","reasoning":{"effort":"medium"}}`
 
 ## Thinking
 
-Use `reasoning_effort` in Chat Completions and `reasoning.effort` in Responses. For **Gemini 4 Neon**, **Gemini 4 Hydrogen**, **Gemini 4 Carbon**, **Gemini 4 Argon**, **Gemini 3.8 Flash** and **Gemini 3.1 Pro Preview**:
+Set `reasoning_effort` (Chat Completions) or `reasoning.effort` (Responses):
 
-| Client value | Vertex level | Use |
+| Client value | Gemini 4 / 3.8 Flash / 3.7 Flash / 3.1 Pro Preview | Other Gemini 3 text models |
 | --- | --- | --- |
-| `none`, `minimal`, `low` | `LOW` | Fast replies and extraction |
-| `medium` | `MEDIUM` | General coding and analysis |
-| `high` | `HIGH` | More complex reasoning |
-| `xhigh`, `max` | `XHIGH` on Neon and Hydrogen, `HIGH` elsewhere | Extended reasoning depth |
+| `none`, `minimal` | `LOW` | `MINIMAL` |
+| `low` | `LOW` | `LOW` |
+| `medium` | `MEDIUM` | `MEDIUM` |
+| `high` | `HIGH` | `HIGH` |
+| `xhigh`, `max` | `XHIGH` (Neon & Hydrogen) / `HIGH` (others) | `HIGH` |
+| *(omitted)* | `HIGH` (Neon, Hydrogen, 3.1 Pro) / `MEDIUM` (Carbon, Argon, 3.8 & 3.7 Flash) | Model default |
 
-When omitted, Neon, Hydrogen and 3.1 Pro Preview default to `HIGH`; Carbon, Argon and 3.8 Flash default to `MEDIUM`. `none` selects the lowest thinking level; thinking stays enabled.
+## Notes
 
-The `-nothinking` and `-max` model suffixes select the lowest (`LOW`) and highest (`XHIGH` on Neon and Hydrogen, `HIGH` elsewhere) level respectively, overriding the request field. For example, `gemini-4-neon-max` uses `XHIGH` even with `reasoning_effort: "low"`.
-
-`max_tokens` (Chat) and `max_output_tokens` (Responses) cover thinking tokens and the final answer. Leave enough output tokens for both.
+- `max_tokens` (Chat) and `max_output_tokens` (Responses) cover both thinking tokens and visible output.
+- `-nothinking` and `-max` override `reasoning_effort` / `reasoning.effort`.
+- Keep `thought_signature` on tool-call turns; send full conversation history in Responses `input` (`previous_response_id` is not stored).
+- Unsupported fields are stripped automatically: sampling controls, penalties and `n=1` on Gemini 4 (`n != 1` returns HTTP 400), and penalties on Gemini 3.8 / 3.7 / 3.6 Flash and 3.5 Flash-Lite.
+- Request bodies are capped at 50 MiB (HTTP 413).
+- Workers Free allows **10 ms CPU per request**; use Workers Paid for image generation ([Cloudflare limits](https://developers.cloudflare.com/workers/platform/limits/)). Set a [GCP budget / spend cap](https://docs.cloud.google.com/billing/docs/how-to/budgets-spend-caps).
 
 ## Development
 
 ```bash
-npm run dev       # Local Worker; secrets in .dev.vars
+npm run dev       # Local Worker (.dev.vars)
 npm run verify    # Typecheck, unit tests and coverage
-npm run bench     # CPU benchmark
+npm run bench     # Local CPU benchmark
 ```
 
-[Test setup](test/README.md) · [Test results and CPU measurements](docs/testing.md)
-
-Workers Free allows **10 ms CPU per request**. Use Workers Paid for image generation. [Cloudflare limits](https://developers.cloudflare.com/workers/platform/limits/).
-
-Vertex usage is billed to your GCP project. Set a [Vertex spend cap](https://docs.cloud.google.com/billing/docs/how-to/budgets-spend-caps) to control usage.
-
-Inspired by [gzzhongqi/vertex2openai](https://github.com/gzzhongqi/vertex2openai). [MIT License](LICENSE).
+[Tests](test/README.md) · [Validation results](docs/testing.md) · Inspired by [gzzhongqi/vertex2openai](https://github.com/gzzhongqi/vertex2openai) · [MIT License](LICENSE)

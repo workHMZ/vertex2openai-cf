@@ -4,7 +4,7 @@
 
 import type { Env } from "../types";
 import { getExpressKeys, parseServiceAccountJsons, getLocation } from "../config";
-import { getServiceAccountToken } from "./auth";
+import { evictServiceAccountToken, getServiceAccountToken } from "./auth";
 
 export interface VertexClientOptions {
   authType: "express" | "service_account";
@@ -26,6 +26,7 @@ export interface CredentialSource {
   /** Safe to log — never contains key material. */
   label: string;
   resolve(): Promise<VertexClientOptions>;
+  evict?: () => Promise<void>;
 }
 
 interface ServiceAccountJson {
@@ -75,10 +76,11 @@ function serviceAccountSources(env: Env): CredentialSource[] {
     label: `service account ${sa.client_email}`,
     resolve: async () => ({
       authType: "service_account" as const,
-      projectId: env.GCP_PROJECT_ID || sa.project_id,
+      projectId: env.GCP_PROJECT_ID?.trim() || sa.project_id,
       location,
       authHeader: `Bearer ${await getServiceAccountToken(sa)}`,
     }),
+    evict: () => evictServiceAccountToken(sa),
   }));
 }
 
@@ -120,11 +122,13 @@ export function buildOpenAIEndpointUrl(
     throw new Error("OpenAI-compatible endpoint requires Service Account credentials.");
   }
 
+  const projectId = encodeURIComponent(opts.projectId);
+  const location = encodeURIComponent(opts.location);
   const host =
     opts.location === "global"
       ? "https://aiplatform.googleapis.com"
-      : `https://${opts.location}-aiplatform.googleapis.com`;
-  return `${host}/v1/projects/${opts.projectId}/locations/${opts.location}/endpoints/openapi${path}`;
+      : `https://${location}-aiplatform.googleapis.com`;
+  return `${host}/v1/projects/${projectId}/locations/${location}/endpoints/openapi${path}`;
 }
 
 /**
@@ -143,13 +147,15 @@ export function buildProjectGenerateContentUrl(
     throw new Error("Project-scoped generateContent requires Service Account credentials.");
   }
 
+  const projectId = encodeURIComponent(opts.projectId);
+  const location = encodeURIComponent(opts.location);
   const host =
     opts.location === "global"
       ? "https://aiplatform.googleapis.com"
-      : `https://${opts.location}-aiplatform.googleapis.com`;
+      : `https://${location}-aiplatform.googleapis.com`;
   const action = stream ? "streamGenerateContent" : "generateContent";
   const query = stream ? "?alt=sse" : "";
-  return `${host}/v1/projects/${opts.projectId}/locations/${opts.location}/publishers/google/models/${encodeURIComponent(
+  return `${host}/v1/projects/${projectId}/locations/${location}/publishers/google/models/${encodeURIComponent(
     model
   )}:${action}${query}`;
 }

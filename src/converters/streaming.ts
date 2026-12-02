@@ -4,12 +4,26 @@
 
 import type { OpenAIUsage, VertexPart, VertexResponse } from "../types";
 import { convertFunctionCallsToOpenAI } from "./tools";
-import { mapFinishReason } from "./finish-reason";
+import {
+  mapFinishReason,
+  isAbnormalToolFinishReason,
+  markAbnormalToolFinish,
+} from "./finish-reason";
 import { buildUsage, normalizeUsage } from "./response";
+import { readToolCallSignature } from "./thought-signature";
 import { SseLineBuffer } from "./sse-lines";
-import { createChatSseSink, streamError, type ChatStreamSink, type ChatStreamChunk } from "./stream-events";
+import {
+  createChatSseSink,
+  streamError,
+  type ChatStreamSink,
+  type ChatStreamChunk,
+} from "./stream-events";
 
 const THINKING_TAG = "vertex_think_tag";
+
+export interface VertexStreamOptions {
+  includeUsage?: boolean;
+}
 
 /**
  * Processor for extracting reasoning content from streamed chunks.
@@ -21,14 +35,19 @@ export class StreamingReasoningProcessor {
   private buffer = "";
   private insideTag = false;
   private partialTagBuffer = "";
-  // Vertex follows the closing tag with "\n\n"; the non-streaming path trims
-  // it, so strip whitespace ahead of the first visible text after a thought.
-  private sawThought = false;
-  private sawVisible = false;
+  // Vertex follows the closing tag with "\n\n"; strip only line breaks right
+  // after a closing tag so indentation before a tag and on the first code line
+  // after a tag both remain intact.
+  private stripAfterClose = false;
 
-  private visible(text: string): string {
-    if (this.sawThought && !this.sawVisible) text = text.replace(/^\s+/, "");
-    if (/\S/.test(text)) this.sawVisible = true;
+  private consumeVisible(text: string): string {
+    if (!text) return "";
+    if (this.stripAfterClose) {
+      text = text.replace(/^[\r\n]+/, "");
+      if (text.length > 0) {
+        this.stripAfterClose = false;
+      }
+    }
     return text;
   }
 
@@ -55,7 +74,7 @@ export class StreamingReasoningProcessor {
           for (let i = 1; i < Math.min(this.openTag.length, this.buffer.length + 1); i++) {
             if (this.buffer.slice(-i) === this.openTag.slice(0, i)) {
               if (this.buffer.length > i) {
-                processed += this.buffer.slice(0, -i);
+                processed += this.consumeVisible(this.buffer.slice(0, -i));
               }
               this.partialTagBuffer = this.buffer.slice(-i);
               this.buffer = "";
@@ -64,15 +83,15 @@ export class StreamingReasoningProcessor {
             }
           }
           if (!partial) {
-            processed += this.buffer;
+            processed += this.consumeVisible(this.buffer);
             this.buffer = "";
           }
           break;
         } else {
-          processed += this.buffer.slice(0, openPos);
+          processed += this.consumeVisible(this.buffer.slice(0, openPos));
           this.buffer = this.buffer.slice(openPos + this.openTag.length);
           this.insideTag = true;
-          this.sawThought = true;
+          this.stripAfterClose = false;
         }
       } else {
         const closePos = this.buffer.indexOf(this.closeTag);
@@ -99,11 +118,12 @@ export class StreamingReasoningProcessor {
           reasoning += this.buffer.slice(0, closePos);
           this.buffer = this.buffer.slice(closePos + this.closeTag.length);
           this.insideTag = false;
+          this.stripAfterClose = true;
         }
       }
     }
 
-    return [this.visible(processed), reasoning];
+    return [processed, reasoning];
   }
 
   /** Flush remaining buffered content. Returns [content, reasoning]. */
@@ -116,7 +136,7 @@ export class StreamingReasoningProcessor {
       this.insideTag = false;
       return ["", rest];
     }
-    return [this.visible(rest), ""];
+    return [this.consumeVisible(rest), ""];
   }
 }
 
@@ -130,6 +150,7 @@ export function createStreamTransformer(
   const responseId = `chatcmpl-${crypto.randomUUID()}`;
   let doneSent = false;
   let finishEmitted = false;
+  let sawToolCall = false;
   type Controller = TransformStreamDefaultController<Uint8Array>;
 
   function flushText(controller: Controller) {
@@ -188,8 +209,26 @@ export function createStreamTransformer(
 
     const delta = choice.delta ?? {};
     choice.delta = delta;
+    if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+      sawToolCall = true;
+      delta.tool_calls = delta.tool_calls.map((tc) => {
+        const sig = readToolCallSignature(tc);
+        return sig && !tc.thought_signature
+          ? { ...tc, thought_signature: sig }
+          : tc;
+      });
+    }
+
     const content = typeof delta.content === "string" ? delta.content : "";
-    const finishReason = choice.finish_reason ?? null;
+    let finishReason = choice.finish_reason ?? null;
+    if (finishReason) {
+      if (sawToolCall && (finishReason === "stop" || isAbnormalToolFinishReason(finishReason))) {
+        finishReason = "tool_calls";
+      } else if (!sawToolCall && (finishReason === "tool_calls" || isAbnormalToolFinishReason(finishReason))) {
+        finishReason = "stop";
+        markAbnormalToolFinish(choice);
+      }
+    }
     choice.finish_reason = finishReason;
     delete delta.extra_content;
 
@@ -227,8 +266,15 @@ export function createStreamTransformer(
 /** Decode native Vertex frames without serializing an intermediate SSE stream. */
 export function createVertexStreamTransformer(
   requestModel: string,
-  emit: ChatStreamSink = createChatSseSink()
+  emitOrOptions?: ChatStreamSink | VertexStreamOptions,
+  maybeOptions?: VertexStreamOptions
 ): TransformStream<Uint8Array, Uint8Array> {
+  const emit =
+    typeof emitOrOptions === "function" ? emitOrOptions : createChatSseSink();
+  const options =
+    typeof emitOrOptions === "function" ? maybeOptions : emitOrOptions;
+  const includeUsage = options?.includeUsage !== false;
+
   const input = new SseLineBuffer();
   const responseId = `chatcmpl-${crypto.randomUUID()}`;
   const created = Math.floor(Date.now() / 1000);
@@ -237,12 +283,21 @@ export function createVertexStreamTransformer(
   let toolCallIndex = 0;
   let sawToolCall = false;
   let finished = false;
+  let latestUsage: OpenAIUsage | undefined;
   type Controller = TransformStreamDefaultController<Uint8Array>;
 
-  function enqueueChunk(controller: Controller, delta: Record<string, unknown>, finishReason: string | null, usage?: OpenAIUsage) {
+  function enqueueChunk(
+    controller: Controller,
+    delta: Record<string, unknown>,
+    finishReason: string | null,
+    usage?: OpenAIUsage,
+    abnormalTool = false
+  ) {
+    const choice = { index: 0, delta, finish_reason: finishReason };
+    if (abnormalTool) markAbnormalToolFinish(choice);
     emit({
       id: responseId, object: "chat.completion.chunk", created, model: requestModel,
-      choices: [{ index: 0, delta, finish_reason: finishReason }],
+      choices: [choice],
       ...(usage ? { usage } : {}),
     }, controller);
   }
@@ -261,10 +316,13 @@ export function createVertexStreamTransformer(
       finish(controller);
       return;
     }
+    if (data.usageMetadata) {
+      latestUsage = buildUsage(data.usageMetadata);
+    }
     if (!data.candidates?.length && data.promptFeedback?.blockReason) {
       if (!sentRole) enqueueChunk(controller, { role: "assistant" }, null);
       sentRole = true;
-      enqueueChunk(controller, {}, "content_filter", data.usageMetadata ? buildUsage(data.usageMetadata) : undefined);
+      enqueueChunk(controller, {}, "content_filter", includeUsage ? latestUsage : undefined);
       finished = true;
       return;
     }
@@ -289,10 +347,16 @@ export function createVertexStreamTransformer(
       toolCallIndex++;
     }
     if (candidate?.finishReason) {
-      enqueueChunk(controller, {}, mapFinishReason(candidate.finishReason, sawToolCall), data.usageMetadata ? buildUsage(data.usageMetadata) : undefined);
+      enqueueChunk(
+        controller,
+        {},
+        mapFinishReason(candidate.finishReason, sawToolCall),
+        includeUsage ? latestUsage : undefined,
+        !sawToolCall && isAbnormalToolFinishReason(candidate.finishReason)
+      );
       finished = true;
-    } else if (data.usageMetadata && !candidate) {
-      emit({ id: responseId, object: "chat.completion.chunk", created, model: requestModel, choices: [], usage: buildUsage(data.usageMetadata) }, controller);
+    } else if (finished && data.usageMetadata && !candidate && includeUsage) {
+      emit({ id: responseId, object: "chat.completion.chunk", created, model: requestModel, choices: [], usage: latestUsage }, controller);
     }
   }
 

@@ -14,17 +14,40 @@ describe("SseLineBuffer", () => {
     assert.equal(b.rest(), "");
   });
 
+  test("strips \\r on CRLF streams and splits standalone CR lines", () => {
+    const crlf = new SseLineBuffer();
+    assert.deepEqual(crlf.push(bytes("data: a\r\n\r\ndata: b\r\n")), ["data: a", "", "data: b"]);
+    assert.equal(crlf.rest(), "");
+
+    const cr = new SseLineBuffer();
+    assert.deepEqual(cr.push(bytes("data: x\r\rdata: y\r")), ["data: x", "", "data: y"]);
+    assert.equal(cr.rest(), "");
+  });
+
+  test("handles CRLF split across chunks and empty chunks in between", () => {
+    const b = new SseLineBuffer();
+    assert.deepEqual(b.push(bytes("data: first\r")), ["data: first"]);
+    assert.deepEqual(b.push(new Uint8Array(0)), []);
+    assert.deepEqual(b.push(bytes("\n\r\ndata: second\r")), ["", "data: second"]);
+    assert.deepEqual(b.push(bytes("\n")), []);
+    assert.equal(b.rest(), "");
+  });
+
   test("hands back an unterminated last line at the end", () => {
     const b = new SseLineBuffer();
     b.push(bytes("data: x\ndata: tail"));
     assert.equal(b.rest(), "data: tail");
   });
 
-  test("reassembles a multi-byte character split across chunks", () => {
+  test("reassembles a multi-byte character split across chunks and flushes incomplete UTF-8", () => {
     const b = new SseLineBuffer();
     const all = bytes("data: 東京\n");
     const lines = [...b.push(all.subarray(0, 8)), ...b.push(all.subarray(8))];
     assert.deepEqual(lines, ["data: 東京"]);
+
+    const truncated = new SseLineBuffer();
+    assert.deepEqual(truncated.push(all.subarray(0, 8)), []);
+    assert.equal(truncated.rest(), "data: \uFFFD");
   });
 
   test("a multi-megabyte line in small chunks costs linear time", () => {
