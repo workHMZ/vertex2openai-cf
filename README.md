@@ -8,11 +8,11 @@ https://github.com/user-attachments/assets/a593be8b-0c9c-46d9-9b3c-a5d5cfbb45a0
 
 ## Models
 
-15 default models in [`src/models.json`](src/models.json) (81 service-account variants, 57 Express variants):
+16 default models in [`src/models.json`](src/models.json) (87 service-account variants, 61 Express variants):
 
 | Group | Model IDs |
 | --- | --- |
-| Gemini 4 text | `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-argon` (plus allowlisted `gemini-4-{neon,carbon,argon}-cyber-permissive`) |
+| Gemini 4 text | `gemini-helium`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-argon` (plus allowlisted `gemini-helium-cyber-permissive`, `gemini-4-{neon,carbon,argon}-cyber-permissive`) |
 | Gemini 3 text | `gemini-3.8-flash` (plus allowlisted `gemini-3.8-flash-cyber`), `gemini-3.7-flash`, `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-3.1-pro-preview`, `gemini-3-flash-preview` |
 | Gemini 3 image | `gemini-3-pro-image`, `gemini-3.1-flash-image`, `gemini-3.1-flash-lite-image` |
 
@@ -28,7 +28,7 @@ Optional `google/` or `publishers/google/models/` prefixes, `-001` snapshot suff
 
 ## Deploy
 
-Requires Node.js `22.23.4+`, `24.22.1+`, or `26.12.1+` (`.nvmrc` pins `24.22.1`). Enable Vertex AI and billing on your GCP project when using service accounts.
+Requires Node.js `22.24.0+`, `24.24.0+`, or `26.15.0+` (`.nvmrc` pins `24.24.0`). Enable Vertex AI and billing on your GCP project when using service accounts.
 
 ```bash
 git clone https://github.com/workHMZ/vertex2openai-cf.git
@@ -69,21 +69,21 @@ Responses API (`POST /v1/responses`): `{"model":"gemini-4-neon","input":"Hi","re
 
 Set `reasoning_effort` (Chat Completions) or `reasoning.effort` (Responses):
 
-| Client value | Gemini 4 / 3.8 Flash / 3.7 Flash / 3.1 Pro Preview | Other Gemini 3 text models |
-| --- | --- | --- |
-| `none`, `minimal` | `LOW` | `MINIMAL` |
-| `low` | `LOW` | `LOW` |
-| `medium` | `MEDIUM` | `MEDIUM` |
-| `high` | `HIGH` | `HIGH` |
-| `xhigh`, `max` | `XHIGH` (Neon & Hydrogen) / `HIGH` (others) | `HIGH` |
-| *(omitted)* | `HIGH` (Neon, Hydrogen, 3.1 Pro) / `MEDIUM` (Carbon, Argon, 3.8 & 3.7 Flash) | Model default |
+| Client value | Gemini Helium | Other Gemini 4 / 3.8 & 3.7 Flash / 3.1 Pro Preview | Other Gemini 3 text models |
+| --- | --- | --- | --- |
+| `none`, `minimal` | `MINIMAL` | `LOW` | `MINIMAL` |
+| `low` | `LOW` | `LOW` | `LOW` |
+| `medium` | `MEDIUM` | `MEDIUM` | `MEDIUM` |
+| `high` | `HIGH` | `HIGH` | `HIGH` |
+| `xhigh`, `max` | `XHIGH` | `XHIGH` (Neon & Hydrogen) / `HIGH` (others) | `HIGH` |
+| *(omitted)* | `HIGH` | `HIGH` (Neon, Hydrogen, 3.1 Pro) / `MEDIUM` (Carbon, Argon, 3.8 & 3.7 Flash) | Model default |
 
 ## Notes
 
 - `max_tokens` (Chat) and `max_output_tokens` (Responses) cover both thinking tokens and visible output.
 - `-nothinking` and `-max` override `reasoning_effort` / `reasoning.effort`.
 - Keep `thought_signature` on tool-call turns; send full conversation history in Responses `input` (`previous_response_id` is not stored).
-- Unsupported fields are stripped automatically: sampling controls, penalties and `n=1` on Gemini 4 (`n != 1` returns HTTP 400), and penalties on Gemini 3.8 / 3.7 / 3.6 Flash and 3.5 Flash-Lite.
+- Unsupported fields are stripped automatically: sampling controls, penalties and `n=1` on Gemini 4 (including Helium; `n != 1` returns HTTP 400), and penalties on Gemini 3.8 / 3.7 / 3.6 Flash and 3.5 Flash-Lite.
 - Request bodies are capped at 50 MiB (HTTP 413).
 - Workers Free allows **10 ms CPU per request**; use Workers Paid for image generation ([Cloudflare limits](https://developers.cloudflare.com/workers/platform/limits/)). Set a [GCP budget / spend cap](https://docs.cloud.google.com/billing/docs/how-to/budgets-spend-caps).
 

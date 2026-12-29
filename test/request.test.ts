@@ -23,9 +23,11 @@ const req = (over: Partial<OpenAIRequest> = {}): OpenAIRequest => ({
   ...over,
 });
 
-describe("Gemini 4 Neon, Hydrogen, Carbon and Argon requests", () => {
+describe("Gemini 4 Helium, Neon, Hydrogen, Carbon and Argon requests", () => {
   test("filters unsupported and ignored parameters on both upstream routes", () => {
     for (const model of [
+      "gemini-helium",
+      "gemini-helium-cyber-permissive",
       "gemini-4-neon",
       "gemini-4-neon-cyber-permissive",
       "gemini-4-hydrogen",
@@ -34,6 +36,7 @@ describe("Gemini 4 Neon, Hydrogen, Carbon and Argon requests", () => {
       "gemini-4-argon",
       "gemini-4-argon-cyber-permissive",
     ]) {
+      const floor = model.startsWith("gemini-helium") ? "MINIMAL" : "LOW";
       const request = req({ model, n: 1, frequency_penalty: 0,
         presence_penalty: 0.5, temperature: 0.2, top_p: 0.9, top_k: 20,
         max_tokens: 8192, reasoning_effort: "none" });
@@ -44,7 +47,7 @@ describe("Gemini 4 Neon, Hydrogen, Carbon and Argon requests", () => {
         assert.ok(!(field in native), `${model}:${field}`);
       }
       assert.equal(native.maxOutputTokens, 8192);
-      assert.deepEqual(native.thinkingConfig, { includeThoughts: true, thinkingLevel: "LOW" });
+      assert.deepEqual(native.thinkingConfig, { includeThoughts: true, thinkingLevel: floor });
       const openai = buildOpenAICompatibleBody(request, info);
       for (const field of ["n", "frequency_penalty", "presence_penalty", "temperature", "top_p", "top_k"]) {
         assert.ok(!(field in openai), `${model}:${field}`);
@@ -52,13 +55,15 @@ describe("Gemini 4 Neon, Hydrogen, Carbon and Argon requests", () => {
       assert.equal(openai.model, `google/${model}`);
       assert.equal(openai.max_tokens, 8192);
       assert.deepEqual((openai.extra_body as { google: { thinking_config: unknown } }).google.thinking_config,
-        { include_thoughts: true, thinking_level: "low" });
+        { include_thoughts: true, thinking_level: floor.toLowerCase() });
       assert.deepEqual(request, original);
     }
   });
 
   test("keeps the upstream default and maps both thinking suffixes", () => {
     for (const baseModel of [
+      "gemini-helium",
+      "gemini-helium-cyber-permissive",
       "gemini-4-neon",
       "gemini-4-neon-cyber-permissive",
       "gemini-4-hydrogen",
@@ -66,21 +71,24 @@ describe("Gemini 4 Neon, Hydrogen, Carbon and Argon requests", () => {
       "gemini-4-carbon-cyber-permissive",
       "gemini-4-argon",
     ]) {
-      const top = /^gemini-4-(neon|hydrogen)/.test(baseModel) ? "XHIGH" : "HIGH";
-      for (const [suffix, level] of [["", undefined], ["-nothinking", "LOW"], ["-max", top]] as const) {
+      const floor = baseModel.startsWith("gemini-helium") ? "MINIMAL" : "LOW";
+      const top = /^gemini-(helium|4-(neon|hydrogen))/.test(baseModel) ? "XHIGH" : "HIGH";
+      for (const [suffix, level] of [["", undefined], ["-nothinking", floor], ["-max", top]] as const) {
         const request = req({ model: `${baseModel}${suffix}` });
         const info = parseModelName(request.model);
-        assert.equal(buildGenerationConfig(request, info).thinkingConfig?.thinkingLevel, level);
+        assert.equal(buildGenerationConfig(request, info).thinkingConfig?.thinkingLevel, level, `${baseModel}${suffix}`);
         const google = (buildOpenAICompatibleBody(request, info).extra_body as {
           google: { thinking_config: { thinking_level?: string } };
         }).google;
-        assert.equal(google.thinking_config.thinking_level, level?.toLowerCase());
+        assert.equal(google.thinking_config.thinking_level, level?.toLowerCase(), `${baseModel}${suffix}`);
       }
     }
   });
 
-  test("only Neon and Hydrogen receive XHIGH for xhigh and max effort", () => {
+  test("only Helium, Neon and Hydrogen receive XHIGH for xhigh and max effort", () => {
     for (const [model, top] of [
+      ["gemini-helium", "XHIGH"],
+      ["gemini-helium-cyber-permissive", "XHIGH"],
       ["gemini-4-neon", "XHIGH"],
       ["gemini-4-neon-cyber-permissive", "XHIGH"],
       ["gemini-4-hydrogen", "XHIGH"],
@@ -156,6 +164,20 @@ describe("parseModelName", () => {
     );
     assert.equal(
       buildGenerationConfig(req({ frequency_penalty: 0.5 }), stacked).frequencyPenalty,
+      undefined
+    );
+
+    const heliumStacked = parseModelName("  [pay]  Google/Gemini-Helium-Search-NoThinking  ");
+    assert.equal(heliumStacked.isPay, true);
+    assert.equal(heliumStacked.isSearch, true);
+    assert.equal(heliumStacked.isNoThinking, true);
+    assert.equal(heliumStacked.baseModel, "gemini-helium");
+    assert.equal(
+      buildGenerationConfig(req({ frequency_penalty: 0.5 }), heliumStacked).thinkingConfig?.thinkingLevel,
+      "MINIMAL"
+    );
+    assert.equal(
+      buildGenerationConfig(req({ frequency_penalty: 0.5 }), heliumStacked).frequencyPenalty,
       undefined
     );
 
@@ -612,7 +634,7 @@ describe("buildVertexGenerateContentBody", () => {
     assert.equal(body.contents[0].role, "user");
   });
 
-  test("signs tool history for every supported Gemini 3 model", () => {
+  test("signs tool history for every supported Gemini 3 and 4 model", () => {
     const messages: OpenAIMessage[] = [
       {
         role: "assistant",
@@ -622,7 +644,7 @@ describe("buildVertexGenerateContentBody", () => {
         ],
       },
     ];
-    for (const model of ["gemini-3-flash-preview", "gemini-3.8-flash"]) {
+    for (const model of ["gemini-3-flash-preview", "gemini-3.8-flash", "gemini-helium"]) {
       const body = buildVertexGenerateContentBody(
         req({ messages }),
         parseModelName(model)

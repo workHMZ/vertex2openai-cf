@@ -13,6 +13,10 @@ import defaultModels from "../src/models.json";
 describe("parseModelVersion", () => {
   test("reads major.minor from every current id shape", () => {
     const cases: Array<[string, number, number]> = [
+      ["gemini-helium", 4, 0],
+      ["gemini-helium-001", 4, 0],
+      [" Gemini-Helium ", 4, 0],
+      ["gemini-helium-cyber-permissive", 4, 0],
       ["gemini-4-neon", 4, 0],
       ["gemini-4-neon-001", 4, 0],
       [" Gemini-4-Neon ", 4, 0],
@@ -33,6 +37,7 @@ describe("parseModelVersion", () => {
   test("returns null for ids it cannot read", () => {
     assert.equal(parseModelVersion("text-bison"), null);
     assert.equal(parseModelVersion("gemini-pro"), null);
+    assert.equal(parseModelVersion("gemini-helium2"), null);
   });
 
   test("keeps 3.10 above 3.8 instead of comparing as text", () => {
@@ -161,6 +166,24 @@ describe("getModelCapabilities", () => {
   });
 
   test("matches -001 version snapshots and mixed case without breaking cyber variants", () => {
+    const heliumSnap = getModelCapabilities("gemini-helium-001");
+    assert.equal(heliumSnap.isSupported, true);
+    assert.equal(heliumSnap.supportsMinimalThinkingLevel, true);
+    assert.equal(heliumSnap.supportsPenalties, false);
+    assert.equal(heliumSnap.supportsSampling, false);
+    assert.equal(heliumSnap.supportsCandidateCount, false);
+    assert.equal(heliumSnap.supportsXHighThinkingLevel, true);
+
+    const heliumMixed = getModelCapabilities("Gemini-Helium-002");
+    assert.equal(heliumMixed.supportsMinimalThinkingLevel, true);
+    assert.equal(heliumMixed.supportsCandidateCount, false);
+    assert.equal(heliumMixed.supportsXHighThinkingLevel, true);
+
+    const heliumCyberSnap = getModelCapabilities("gemini-helium-cyber-permissive-001");
+    assert.equal(heliumCyberSnap.supportsMinimalThinkingLevel, true);
+    assert.equal(heliumCyberSnap.supportsCandidateCount, false);
+    assert.equal(heliumCyberSnap.supportsXHighThinkingLevel, true);
+
     const neonSnap = getModelCapabilities("gemini-4-neon-001");
     assert.equal(neonSnap.supportsMinimalThinkingLevel, false);
     assert.equal(neonSnap.supportsPenalties, false);
@@ -203,8 +226,10 @@ describe("getModelCapabilities", () => {
     assert.equal(imgSnap.supportsThinking, false);
   });
 
-  test("Gemini 4 Neon, Hydrogen, Carbon and Argon apply their documented restrictions without changing future models", () => {
+  test("Gemini 4 Helium, Neon, Hydrogen, Carbon and Argon apply their documented restrictions without changing future models", () => {
     for (const model of [
+      "gemini-helium",
+      "gemini-helium-cyber-permissive",
       "gemini-4-neon",
       "gemini-4-neon-cyber-permissive",
       "gemini-4-hydrogen",
@@ -214,17 +239,18 @@ describe("getModelCapabilities", () => {
       "gemini-4-argon-cyber-permissive",
     ]) {
       const caps = getModelCapabilities(model);
+      const floor = model.startsWith("gemini-helium") ? "MINIMAL" : "LOW";
       assert.equal(caps.isSupported, true, model);
       assert.equal(caps.supportsThinking, true, model);
-      assert.equal(caps.supportsMinimalThinkingLevel, false, model);
+      assert.equal(caps.supportsMinimalThinkingLevel, floor === "MINIMAL", model);
       assert.equal(caps.supportsPenalties, false, model);
       assert.equal(caps.supportsSampling, false, model);
       assert.equal(caps.supportsCandidateCount, false, model);
-      assert.equal(resolveThinkingLevel("none", caps), "LOW", model);
-      assert.equal(resolveThinkingLevel("minimal", caps), "LOW", model);
+      assert.equal(resolveThinkingLevel("none", caps), floor, model);
+      assert.equal(resolveThinkingLevel("minimal", caps), floor, model);
       assert.equal(resolveThinkingLevel("medium", caps), "MEDIUM", model);
       assert.equal(resolveThinkingLevel("high", caps), "HIGH", model);
-      const top = /^gemini-4-(neon|hydrogen)/.test(model) ? "XHIGH" : "HIGH";
+      const top = /^gemini-(helium|4-(neon|hydrogen))/.test(model) ? "XHIGH" : "HIGH";
       assert.equal(caps.supportsXHighThinkingLevel, top === "XHIGH", model);
       assert.equal(resolveThinkingLevel("xhigh", caps), top, model);
       assert.equal(resolveThinkingLevel("max", caps), top, model);
@@ -306,8 +332,9 @@ describe("bundled model list", () => {
     }
   });
 
-  test("includes Gemini 4 Neon, Hydrogen, Carbon and Argon alongside the GA Gemini 3 flash series", () => {
+  test("includes Gemini 4 Helium, Neon, Hydrogen, Carbon and Argon alongside the GA Gemini 3 flash series", () => {
     for (const id of [
+      "gemini-helium",
       "gemini-4-neon",
       "gemini-4-hydrogen",
       "gemini-4-carbon",

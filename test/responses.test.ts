@@ -199,7 +199,7 @@ describe("responsesRequestToChat", () => {
     assert.equal(chat.reasoning_effort, "high");
   });
 
-  test("3.1 Pro and Gemini 4 Responses minimum effort reach Vertex as LOW", () => {
+  test("3.1 Pro and non-Helium Gemini 4 Responses minimum effort reach Vertex as LOW", () => {
     for (const model of [
       "gemini-3.1-pro-preview",
       "gemini-4-neon",
@@ -218,8 +218,22 @@ describe("responsesRequestToChat", () => {
     }
   });
 
-  test("Responses xhigh effort reaches Neon and Hydrogen as XHIGH and Carbon as HIGH", () => {
+  test("Gemini Helium Responses minimum effort reaches Vertex as MINIMAL", () => {
+    for (const model of ["gemini-helium", "gemini-helium-cyber-permissive"]) {
+      for (const effort of ["none", "minimal"]) {
+        const chat = responsesRequestToChat({
+          model, input: "hi", reasoning: { effort },
+        });
+        const config = buildGenerationConfig(chat, parseModelName(chat.model));
+        assert.equal(config.thinkingConfig?.thinkingLevel, "MINIMAL", `${model}/${effort}`);
+      }
+    }
+  });
+
+  test("Responses xhigh effort reaches Helium, Neon and Hydrogen as XHIGH and Carbon as HIGH", () => {
     for (const [model, level] of [
+      ["gemini-helium", "XHIGH"],
+      ["gemini-helium-cyber-permissive", "XHIGH"],
       ["gemini-4-neon", "XHIGH"],
       ["gemini-4-neon-cyber-permissive", "XHIGH"],
       ["gemini-4-hydrogen", "XHIGH"],

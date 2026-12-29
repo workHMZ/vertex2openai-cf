@@ -7,7 +7,7 @@ npm ci
 npm run verify
 ```
 
-`verify` runs `tsc --noEmit` and **334 unit tests** (64 suites) on Node's built-in test runner, enforcing **≥99% line, ≥90% branch and 100% function** coverage on Node 22.18+ (currently **100.00% lines, 96.43% branches, 100.00% functions**).
+`verify` runs `tsc --noEmit` and **335 unit tests** (64 suites) on Node's built-in test runner, enforcing **≥99% line, ≥90% branch and 100% function** coverage on Node 22.18+ (currently **100.00% lines, 96.43% branches, 100.00% functions**).
 
 Run a single test file:
 
@@ -37,6 +37,7 @@ E2E_API_KEY=your-key E2E_BASE_URL=http://localhost:8787 E2E_REQUIRE_BOTH_ROUTES=
 With Node 22.18+ and an authenticated `gcloud` CLI:
 
 ```bash
+npm run test:helium:gcloud
 npm run test:neon:gcloud
 npm run test:hydrogen:gcloud
 npm run test:carbon:gcloud

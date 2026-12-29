@@ -38,24 +38,37 @@ export interface ModelCapabilities {
 export const MINIMUM_SUPPORTED_MAJOR = 3;
 
 /**
- * Gemini 3 models that reject `thinkingLevel: "MINIMAL"` with HTTP 400
- * (verified against the live Vertex API, 2026-12-02; `gemini-3.8-flash-cyber`
- * per Google's allowlist model guide). These models accept LOW as their
- * minimum level, so requests for MINIMAL fall back to LOW.
+ * Models that reject `thinkingLevel: "MINIMAL"` with HTTP 400 (Gemini 3.x and
+ * Gemini 4 Neon/Hydrogen/Carbon/Argon verified against the live Vertex API or
+ * Google Cloud documentation). Gemini Helium (`gemini-helium` and allowlisted
+ * `gemini-helium-cyber-permissive`) supports `MINIMAL` and is excluded here.
+ * Models in this set accept LOW as their minimum level, so MINIMAL falls back
+ * to LOW.
  */
 const NO_MINIMAL_THINKING_LEVEL = new Set([
   "gemini-3.1-pro-preview",
   "gemini-3.7-flash",
   "gemini-3.8-flash",
   "gemini-3.8-flash-cyber",
+  "gemini-4-neon",
+  "gemini-4-neon-cyber-permissive",
+  "gemini-4-hydrogen",
+  "gemini-4-carbon",
+  "gemini-4-carbon-cyber-permissive",
+  "gemini-4-argon",
+  "gemini-4-argon-cyber-permissive",
 ]);
 
 /**
- * Gemini 4 Neon, Hydrogen, Carbon and Argon API restrictions documented by
- * Google Cloud: thinkingLevel rejects MINIMAL, custom sampling is ignored,
- * penalties 400, and candidateCount is fixed at 1.
+ * Gemini 4 family (Helium, Neon, Hydrogen, Carbon and Argon) API restrictions
+ * documented by Google Cloud: custom sampling (`temperature`, `topP`, `topK`)
+ * is ignored, penalties return HTTP 400, and `candidateCount` is fixed at 1.
+ * Note: Helium accepts `thinkingLevel: "MINIMAL"`, unlike earlier Gemini 4
+ * models (handled separately via `NO_MINIMAL_THINKING_LEVEL`).
  */
 const GEMINI_4_RESTRICTED_MODELS = new Set([
+  "gemini-helium",
+  "gemini-helium-cyber-permissive",
   "gemini-4-neon",
   "gemini-4-neon-cyber-permissive",
   "gemini-4-hydrogen",
@@ -67,10 +80,13 @@ const GEMINI_4_RESTRICTED_MODELS = new Set([
 
 /**
  * Models that accept `thinkingLevel: "XHIGH"` (Hydrogen verified against the
- * live API 2026-11-16, Neon 2026-12-02; the allowlisted Neon cyber-permissive
- * variant per Google's Neon guide). Everywhere else XHIGH folds down to HIGH.
+ * live API 2026-11-16, Neon 2026-12-02; Gemini Helium, allowlisted Helium for
+ * cyber and Neon cyber-permissive per Google Cloud documentation). Everywhere
+ * else XHIGH folds down to HIGH.
  */
 const XHIGH_THINKING_LEVEL = new Set([
+  "gemini-helium",
+  "gemini-helium-cyber-permissive",
   "gemini-4-neon",
   "gemini-4-neon-cyber-permissive",
   "gemini-4-hydrogen",
@@ -96,6 +112,12 @@ const NO_PENALTIES = new Set([
 ]);
 
 const VERSION_RE = /^gemini-(\d+)(?:\.(\d+))?(?:-|$)/;
+/**
+ * Starting with Gemini Helium, Google dropped the numeric generation prefix
+ * from element-named Gemini 4 model IDs (`gemini-helium` rather than
+ * `gemini-4-helium`). Map known unnumbered Gemini 4 prefixes to major version 4.
+ */
+const UNNUMBERED_GEMINI_4_RE = /^gemini-helium(?:-|$)/;
 const SNAPSHOT_SUFFIX_RE = /-00\d+$/;
 const segment = (id: string, word: string) =>
   new RegExp(`(^|-)${word}(-|$)`).test(id);
@@ -105,9 +127,11 @@ function normalizeModelId(baseModel: string): string {
 }
 
 export function parseModelVersion(baseModel: string): ModelVersion | null {
-  const m = VERSION_RE.exec(normalizeModelId(baseModel));
-  if (!m) return null;
-  return { major: Number(m[1]), minor: m[2] ? Number(m[2]) : 0 };
+  const normalized = normalizeModelId(baseModel);
+  const m = VERSION_RE.exec(normalized);
+  if (m) return { major: Number(m[1]), minor: m[2] ? Number(m[2]) : 0 };
+  if (UNNUMBERED_GEMINI_4_RE.test(normalized)) return { major: 4, minor: 0 };
+  return null;
 }
 
 /** True when `version` is at least major.minor. */
@@ -139,8 +163,7 @@ export function getModelCapabilities(baseModel: string): ModelCapabilities {
     // Text Gemini 3+ models use thinkingConfig; image models omit it to keep
     // upstream's default minimal thinking and avoid thought draft images.
     supportsThinking: isSupported && !isImage,
-    supportsMinimalThinkingLevel:
-      !isGemini4Restricted && !NO_MINIMAL_THINKING_LEVEL.has(lookupId),
+    supportsMinimalThinkingLevel: !NO_MINIMAL_THINKING_LEVEL.has(lookupId),
     supportsXHighThinkingLevel: XHIGH_THINKING_LEVEL.has(lookupId),
     supportsPenalties: !isGemini4Restricted && !NO_PENALTIES.has(lookupId),
     supportsSampling: !isGemini4Restricted,
