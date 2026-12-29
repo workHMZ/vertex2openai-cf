@@ -1,6 +1,14 @@
 # Validation results
 
-Latest (`v2.1.7`) and previous (`v2.1.6`) verification records.
+Latest (`v2.1.8`) and previous (`v2.1.7`, `v2.1.6`) verification records.
+
+## v2.1.8 — 2026-12-29
+
+- **Gate (`npm run verify`, Node `22.23.5`)**: **335/335 unit tests** (64 suites), **100.00% line**, **96.43% branch**, **100.00% function** coverage (`src/model-capabilities.ts`: 100% / 100% / 100%); `tsc --noEmit` 0 errors.
+- **Dependencies**: TypeScript `7.1.2`, Wrangler `4.177.0` (`workerd` `1.20261217.1`, `miniflare` `5.20261217.1`, `undici` `8.13.1`, `compatibility_date = "2026-11-17"`), `@cloudflare/workers-types` `5.20261225.1`, Node baseline `.nvmrc` `24.24.0` / `engines.node` `^22.24.0 || ^24.24.0 || ^26.15.0` (`npm audit`: 0 vulnerabilities).
+- **Bundle (`wrangler deploy --dry-run`)**: **109.39 KiB** (**24.87 KiB gzipped**).
+- **Local `workerd` runtime checks (`wrangler dev`, `workerd` `1.20261217.1`)**: `GET /` HTTP 200; `GET /v1/models` HTTP 200 with 148 variants (`87` `[PAY]` including 6 `gemini-helium*`, `61` `[EXPRESS]` including 4 `gemini-helium*`); `POST /v1/chat/completions` (`gemini-helium`, `n=2`) HTTP 400 (`Model 'gemini-helium' only supports n=1.`).
+- **Not run in this release environment**: live Vertex AI `npm run test:helium:gcloud` and deployed Cloudflare Worker end-to-end checks.
 
 ## v2.1.7 — 2026-12-02
 

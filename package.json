@@ -1,6 +1,6 @@
 {
   "name": "vertex2openai-cf",
-  "version": "2.1.7",
+  "version": "2.1.8",
   "description": "OpenAI-compatible API adapter for Google Vertex AI Gemini 3 and Gemini 4 models, running on Cloudflare Workers. Serves both /v1/chat/completions and /v1/responses.",
   "keywords": [
     "cloudflare-workers",

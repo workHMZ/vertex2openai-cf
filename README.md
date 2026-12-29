@@ -1,6 +1,6 @@
 # Vertex2OpenAI on Cloudflare Workers
 
-**v2.1.7** — OpenAI Chat Completions and Responses adapter for Vertex AI Gemini 3 and 4 on Cloudflare Workers. Zero runtime dependencies.
+**v2.1.8** — OpenAI Chat Completions and Responses adapter for Vertex AI Gemini 3 and 4 on Cloudflare Workers. Zero runtime dependencies.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/workHMZ/vertex2openai-cf)
 
@@ -57,13 +57,13 @@ curl https://your-worker.workers.dev/v1/chat/completions \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gemini-4-neon",
+    "model": "gemini-helium",
     "reasoning_effort": "medium",
     "messages": [{"role": "user", "content": "Hi"}]
   }'
 ```
 
-Responses API (`POST /v1/responses`): `{"model":"gemini-4-neon","input":"Hi","reasoning":{"effort":"medium"}}`
+Responses API (`POST /v1/responses`): `{"model":"gemini-helium","input":"Hi","reasoning":{"effort":"medium"}}`
 
 ## Thinking
 
